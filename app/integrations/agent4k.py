@@ -1,3 +1,4 @@
+import re
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -5,6 +6,10 @@ import httpx
 
 
 class Agent4KUnavailableError(RuntimeError):
+    pass
+
+
+class Agent4KProjectConflictError(RuntimeError):
     pass
 
 
@@ -147,6 +152,10 @@ def _parse_channel_state(payload: dict[str, object]) -> EducationalChannelState:
 
 
 class Agent4KPort(Protocol):
+    async def register_project_organization(
+        self, *, project_ref: str, project_code: str
+    ) -> str: ...
+
     async def resolve_subject(self, *, external_subject_ref: str, organization_ref: str) -> str: ...
 
     async def list_published_assessment_configurations(
@@ -191,6 +200,10 @@ class Agent4KPort(Protocol):
 
 
 class DisabledAgent4KAdapter:
+    async def register_project_organization(self, *, project_ref: str, project_code: str) -> str:
+        del project_ref, project_code
+        raise Agent4KUnavailableError("Agent4K integration is disabled")
+
     async def resolve_subject(self, *, external_subject_ref: str, organization_ref: str) -> str:
         raise Agent4KUnavailableError("Agent4K integration is disabled")
 
@@ -265,6 +278,28 @@ class HttpAgent4KAdapter:
             timeout=timeout_seconds,
             transport=transport,
         )
+
+    async def register_project_organization(self, *, project_ref: str, project_code: str) -> str:
+        try:
+            response = await self._client.post(
+                "/integration/v1/educational-project-organizations",
+                json={"project_ref": project_ref, "project_code": project_code},
+            )
+            if response.status_code == 409:
+                raise Agent4KProjectConflictError("Agent4K project organization conflict")
+            response.raise_for_status()
+            payload = response.json()
+            organization_ref = payload["organization_ref"]
+            if (
+                payload["project_ref"] != project_ref
+                or payload["status"] not in {"created", "existing"}
+                or not isinstance(organization_ref, str)
+                or re.fullmatch(r"organization:[1-9][0-9]{0,18}", organization_ref) is None
+            ):
+                raise ValueError("Invalid project organization response")
+            return organization_ref
+        except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+            raise Agent4KUnavailableError("Agent4K project organization request failed") from exc
 
     async def resolve_subject(self, *, external_subject_ref: str, organization_ref: str) -> str:
         try:

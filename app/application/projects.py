@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.models import (
     AuditEvent,
     Project,
+    ProjectOrganizationRegistration,
     ProjectParticipant,
     ProjectRole,
     ProjectRoleVersion,
@@ -250,10 +251,12 @@ class ProjectService:
         *,
         bootstrap_admin_ids: tuple[int, ...],
         superadmin_ids: tuple[int, ...] = (),
+        register_organizations: bool = False,
     ) -> None:
         self._session_factory = session_factory
         self._bootstrap_admin_ids = frozenset(bootstrap_admin_ids)
         self._superadmin_ids = frozenset(superadmin_ids)
+        self.register_organizations = register_organizations
 
     async def is_superadmin(self, identity: TelegramIdentity) -> bool:
         async with self._session_factory() as session:
@@ -328,6 +331,8 @@ class ProjectService:
             )
             session.add(project)
             await session.flush()
+            if self.register_organizations:
+                session.add(ProjectOrganizationRegistration(project_id=project.id))
             for catalog_role in catalog.roles:
                 await _add_catalog_role(session, project, actor.id, catalog, catalog_role)
             session.add(
@@ -341,6 +346,28 @@ class ProjectService:
                 )
             )
             return project
+
+    async def organization_registration_labels(
+        self, project_ids: tuple[int, ...],
+    ) -> dict[int, str]:
+        if not project_ids or not self.register_organizations:
+            return {}
+        async with self._session_factory() as session:
+            registrations = await session.scalars(
+                select(ProjectOrganizationRegistration).where(
+                    ProjectOrganizationRegistration.project_id.in_(project_ids)
+                )
+            )
+            labels = {}
+            for registration in registrations:
+                if registration.organization_ref:
+                    label = "Организация 4К зарегистрирована"
+                elif registration.blocked:
+                    label = "Регистрация в 4К требует проверки администратора"
+                else:
+                    label = "Организация 4К ожидает регистрации"
+                labels[registration.project_id] = label
+            return labels
 
     async def preview_catalog_backfill(
         self, identity: TelegramIdentity, *, project_code: str

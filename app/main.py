@@ -1,10 +1,12 @@
 import asyncio
 import logging
+from contextlib import suppress
 
 from aiogram import Bot
 
 from app.application.assessments import AssessmentService
 from app.application.participants import ParticipantService
+from app.application.project_organizations import ProjectOrganizationWorker
 from app.application.projects import ProjectService
 from app.application.roles import RoleService
 from app.bot import bot_commands, build_dispatcher
@@ -27,18 +29,24 @@ async def run() -> None:
     settings.validate_runtime()
     logging.basicConfig(level=settings.log_level)
     bot = Bot(token=settings.telegram_bot_token)
+    factory = session_factory(settings.database_url)
+    register_organizations = settings.agent4k_project_organization_registration_enabled
     project_service = ProjectService(
-        session_factory(settings.database_url),
+        factory,
         bootstrap_admin_ids=settings.bootstrap_admin_telegram_ids,
         superadmin_ids=settings.superadmin_telegram_ids,
+        register_organizations=register_organizations,
     )
     participant_service = ParticipantService(
-        session_factory(settings.database_url),
-        invitation_ttl_hours=settings.invitation_ttl_hours,
+        factory, invitation_ttl_hours=settings.invitation_ttl_hours,
     )
-    role_service = RoleService(session_factory(settings.database_url))
-    assessment_service = AssessmentService(session_factory(settings.database_url))
+    role_service = RoleService(factory)
+    assessment_service = AssessmentService(factory)
     agent4k_adapter = make_agent4k_adapter(settings)
+    registration_worker = (
+        asyncio.create_task(ProjectOrganizationWorker(factory, agent4k_adapter).run())
+        if register_organizations else None
+    )
     try:
         await bot.set_my_commands(bot_commands())
         await build_dispatcher(
@@ -50,6 +58,10 @@ async def run() -> None:
             settings.default_project_timezone,
         ).start_polling(bot)
     finally:
+        if registration_worker is not None:
+            registration_worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await registration_worker
         if isinstance(agent4k_adapter, HttpAgent4KAdapter):
             await agent4k_adapter.close()
         await bot.session.close()

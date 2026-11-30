@@ -429,8 +429,12 @@ async def project_dates(
         await message.answer(f"Проект не создан: {exc}\nИсправьте даты или /cancel.")
         return
     await state.clear()
+    registration = (
+        "\nРегистрация организации 4К поставлена в очередь."
+        if project_service.register_organizations else ""
+    )
     await message.answer(
-        f"Проект создан.\n{project.code} — {project.name}\nСтатус: {project.status}"
+        f"Проект создан.\n{project.code} — {project.name}\nСтатус: {project.status}{registration}"
     )
 
 
@@ -441,8 +445,15 @@ async def projects(message: Message, project_service: ProjectService) -> None:
     if not items:
         await message.answer("Доступных проектов пока нет.")
         return
+    registration_labels = await project_service.organization_registration_labels(
+        tuple(item.id for item in items)
+    )
     cards = [
-        f"{item.code} — {item.name}\nКурс: {item.course}\nСтатус: {item.status}" for item in items
+        "\n".join(filter(None, (
+            f"{item.code} — {item.name}\nКурс: {item.course}\nСтатус: {item.status}",
+            registration_labels.get(item.id),
+        )))
+        for item in items
     ]
     await message.answer("\n\n".join(cards))
 

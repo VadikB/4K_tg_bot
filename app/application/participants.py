@@ -13,6 +13,7 @@ from app.models import (
     AuditEvent,
     Invitation,
     Project,
+    ProjectOrganizationRegistration,
     ProjectParticipant,
     User,
     UserSystemRole,
@@ -137,6 +138,11 @@ class ParticipantService:
             )
             if participant is None:
                 raise AccessDeniedError("Участник недоступен.")
+            registration = await session.get(ProjectOrganizationRegistration, project.id)
+            if registration is not None and registration.organization_ref != organization_ref:
+                raise ParticipantIdentityNotReadyError(
+                    "Связь участника должна использовать организацию проекта в 4К."
+                )
             existing_subject = participant.external_subject_ref is not None
             if not existing_subject:
                 participant.external_subject_ref = str(uuid4())

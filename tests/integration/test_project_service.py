@@ -1,9 +1,12 @@
 import asyncio
 import json
 import os
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, date, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from alembic import command
 from alembic.config import Config as AlembicConfig
@@ -18,6 +21,7 @@ from app.application.participants import (
     ParticipantIdentityNotReadyError,
     ParticipantService,
 )
+from app.application.project_organizations import ProjectOrganizationWorker
 from app.application.projects import (
     AccessDeniedError,
     CatalogBackfillError,
@@ -26,6 +30,7 @@ from app.application.projects import (
     TelegramIdentity,
 )
 from app.application.roles import RoleDraft, RoleError, RoleService
+from app.bot import project_dates
 from app.db import session_factory
 from app.integrations.agent4k import (
     Agent4KChannelActionError,
@@ -36,6 +41,7 @@ from app.integrations.agent4k import (
     EducationalContextPreparation,
     EducationalProgramConnection,
     EducationalProgramOption,
+    HttpAgent4KAdapter,
     PublishedRoleProfileReference,
 )
 from app.models import (
@@ -46,6 +52,7 @@ from app.models import (
     Project,
     ProjectAssessmentContextSnapshot,
     ProjectAssessmentSpec,
+    ProjectOrganizationRegistration,
     ProjectParticipant,
     ProjectRole,
     ProjectRoleVersion,
@@ -1580,3 +1587,76 @@ async def test_approval_of_old_spec_cannot_publish_new_draft(database_url: str) 
         admin, project_code="TBA-2026-G01", expected_version=second.version
     )
     assert result.status == "published"
+
+
+@pytest.mark.integration
+async def test_project_organization_job_retries_after_restart_without_backfill(
+    database_url: str,
+) -> None:
+    factory = session_factory(database_url)
+    admin = TelegramIdentity(1001, "Тестовый преподаватель", None)
+    before = ProjectService(factory, bootstrap_admin_ids=(1001,))
+    await before.ensure_actor(admin)
+    legacy = await before.create_project(admin, sample_draft("PRJ-000000000001"))
+    config = AlembicConfig("alembic.ini")
+    config.attributes["database_url_override"] = database_url
+    await asyncio.to_thread(command.downgrade, config, "0013_optional_case_count")
+    await asyncio.to_thread(command.upgrade, config, "head")
+
+    projects = ProjectService(factory, bootstrap_admin_ids=(), register_organizations=True)
+    draft = asdict(sample_draft("PRJ-000000000002"))
+    for date_field in ("starts_on", "ends_on"):
+        draft.pop(date_field)
+    state = SimpleNamespace(get_data=AsyncMock(return_value=draft), clear=AsyncMock())
+    message = SimpleNamespace(
+        text="-",
+        from_user=SimpleNamespace(
+            id=admin.telegram_user_id, username=None, full_name="Тестовый преподаватель",
+        ),
+        answer=AsyncMock(),
+    )
+    await project_dates(message, state, projects)
+    assert "Регистрация организации 4К поставлена в очередь" in message.answer.call_args.args[0]
+    state.clear.assert_awaited_once()
+    visible_projects = await projects.list_projects(admin)
+    created = next(project for project in visible_projects if project.id != legacy.id)
+    assert created.course_external_id == legacy.course_external_id
+    ref = f"project:{created.id}"
+    requests = []
+
+    async def transport(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        assert request.url.path == "/integration/v1/educational-project-organizations"
+        assert requests[-1] == {"project_ref": ref, "project_code": created.code}
+        if len(requests) == 1:
+            raise httpx.ReadTimeout("Lost response after upstream commit", request=request)
+        return httpx.Response(200, json={
+            "project_ref": ref, "organization_ref": "organization:24", "status": "existing",
+        })
+
+    adapter = HttpAgent4KAdapter(
+        base_url="https://test.4k-assistant.ru",
+        token="synthetic",
+        transport=httpx.MockTransport(transport),
+    )
+    try:
+        assert await ProjectOrganizationWorker(factory, adapter).process_next()
+        assert not await ProjectOrganizationWorker(factory, adapter).process_next()
+        async with factory.begin() as session:
+            assert await session.get(ProjectOrganizationRegistration, legacy.id) is None
+            pending = await session.get(ProjectOrganizationRegistration, created.id)
+            assert pending is not None
+            assert pending.organization_ref is None and pending.attempts == 1
+            pending.next_attempt_at = datetime.now(UTC) - timedelta(seconds=1)
+        assert await ProjectOrganizationWorker(factory, adapter).process_next()
+        assert not await ProjectOrganizationWorker(factory, adapter).process_next()
+    finally:
+        await adapter.close()
+    async with factory() as session:
+        registered = await session.get(ProjectOrganizationRegistration, created.id)
+        assert registered is not None
+        assert registered.organization_ref == "organization:24" and registered.attempts == 2
+    assert len(requests) == 2 and requests[0] == requests[1]
+    assert await projects.organization_registration_labels((legacy.id, created.id)) == {
+        created.id: "Организация 4К зарегистрирована",
+    }
