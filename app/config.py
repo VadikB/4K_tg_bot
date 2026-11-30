@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     agent4k_api_url: str = ""
     agent4k_api_token: str = ""
     agent4k_organization_ref: str = ""
+    agent4k_project_organization_registration_enabled: bool = False
     agent4k_integration_mode: IntegrationMode = IntegrationMode.DISABLED
     bootstrap_admin_telegram_ids: tuple[int, ...] = ()
     superadmin_telegram_ids: tuple[int, ...] = ()
@@ -63,5 +64,12 @@ class Settings(BaseSettings):
                 "127.0.0.1", "localhost", "::1",
             }:
                 raise ValueError("Mock integration requires a loopback HTTP AGENT4K_API_URL")
+        if self.agent4k_project_organization_registration_enabled:
+            registration_url = self.agent4k_api_url.rstrip("/")
+            allowed_http = self.agent4k_integration_mode is IntegrationMode.HTTP and (
+                self.app_env == "test" and registration_url == "https://test.4k-assistant.ru"
+            )
+            if not allowed_http and self.agent4k_integration_mode is not IntegrationMode.MOCK:
+                raise ValueError("4K project registration requires the test environment")
         if not 1 <= self.invitation_ttl_hours <= 720:
             raise ValueError("INVITATION_TTL_HOURS must be between 1 and 720")

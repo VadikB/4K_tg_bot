@@ -31,6 +31,7 @@ from app.models import (
     Project,
     ProjectAssessmentContextSnapshot,
     ProjectAssessmentSpec,
+    ProjectOrganizationRegistration,
     ProjectParticipant,
     ProjectRole,
     ProjectRoleVersion,
@@ -335,6 +336,9 @@ class AssessmentService:
             participant = await session.get(ProjectParticipant, participant_id)
             if participant is None or participant.project_id != project.id:
                 raise AssessmentError("Участник не найден в этом проекте.")
+            registration = await session.get(ProjectOrganizationRegistration, project.id)
+            if registration is not None and registration.organization_ref is None:
+                raise AssessmentError("Организация проекта ещё не зарегистрирована в 4К.")
             spec = await session.scalar(
                 select(ProjectAssessmentSpec)
                 .where(

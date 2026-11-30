@@ -65,6 +65,27 @@ class Project(Base, TimestampMixin):
     created_by_user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
 
 
+class ProjectOrganizationRegistration(Base):
+    __tablename__ = "project_organization_registrations"
+    __table_args__ = (
+        Index(
+            "ix_project_org_registration_due",
+            "next_attempt_at",
+            "project_id",
+            postgresql_where=text("organization_ref IS NULL AND NOT blocked"),
+        ),
+    )
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True
+    )
+    organization_ref: Mapped[str | None] = mapped_column(String(64), unique=True)
+    attempts: Mapped[int] = mapped_column(default=0, server_default=text("0"))
+    blocked: Mapped[bool] = mapped_column(default=False, server_default=text("false"))
+    next_attempt_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
 class ProjectStage(Base, TimestampMixin):
     __tablename__ = "project_stages"
     __table_args__ = (UniqueConstraint("project_id", "stage", name="uq_project_stage"),)
