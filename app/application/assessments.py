@@ -15,7 +15,7 @@ from app.application.projects import (
     normalize_project_code,
 )
 from app.application.roles import RoleView, definition_checksum
-from app.config import SingleParticipantAssessmentPilot
+from app.config import AssessmentLaunchTarget, SingleParticipantAssessmentPilot
 from app.integrations.agent4k import (
     Agent4KChannelActionError,
     Agent4KPort,
@@ -405,7 +405,7 @@ class AssessmentService:
         project_code: str,
         participant_id: int,
         role_code: str,
-        pilot: SingleParticipantAssessmentPilot | None = None,
+        launch_target: AssessmentLaunchTarget | None = None,
         selection: AssessmentSelection | None = None,
     ) -> AssessmentAssignmentView:
         if load_role_catalog().find(role_code) is None:
@@ -429,14 +429,15 @@ class AssessmentService:
                 raise AssessmentError(
                     "Спецификация изменилась. Откройте /assign_assessment заново."
                 )
-            if pilot and (
-                project.code != pilot.project_code
+            if launch_target and (
+                project.code != launch_target.project_code
                 or project.created_by_user_id != actor.id
                 or participant.status != "active"
-                or spec.checksum != pilot.spec_checksum
+                or role_code != launch_target.project_role_code
+                or spec.checksum != launch_target.spec_checksum
                 or definition_checksum(dict(spec.snapshot_json)) != spec.checksum
             ):
-                raise AssessmentError("Настройки пилотного назначения изменились.")
+                raise AssessmentError("Проверьте утверждённую роль и спецификацию оценки.")
             assigned_roles = await _assigned_role_versions(
                 session, participant_id=participant.id, role_code=role_code,
             )
@@ -462,8 +463,8 @@ class AssessmentService:
                 if binding is not None
                 else role_version.agent4k_role_profile_version_id
             )
-            if pilot and target_role_id != pilot.role_profile_version_id:
-                raise AssessmentError("Для пилота требуется утверждённое сопоставление роли 4К.")
+            if launch_target and target_role_id != launch_target.role_profile_version_id:
+                raise AssessmentError("Для запуска требуется утверждённое сопоставление роли 4К.")
             assignment = await session.scalar(
                 select(AssessmentAssignment).where(
                     AssessmentAssignment.participant_id == participant.id,
@@ -471,11 +472,11 @@ class AssessmentService:
                     AssessmentAssignment.project_role_version_id == role_version.id,
                 )
             )
-            if pilot and assignment is not None and (
+            if launch_target and assignment is not None and (
                 assignment.status not in {"assigned", "active"}
                 or assignment.role_profile_binding_id != (binding.id if binding else None)
             ):
-                raise AssessmentError("Проверьте ранее созданное назначение в пилотном проекте.")
+                raise AssessmentError("Проверьте статус и роль ранее созданного назначения.")
             if assignment is None:
                 assignment = AssessmentAssignment(
                     participant_id=participant.id,
@@ -535,17 +536,29 @@ class AssessmentService:
         participant_id = active_ids[0]
         assignment = await self.assign(
             identity, project_code=pilot.project_code, participant_id=participant_id,
-            role_code=pilot.project_role_code, pilot=pilot,
+            role_code=pilot.project_role_code, launch_target=pilot,
         )
         await participants.link_assessment_subject(
             identity, project_code=pilot.project_code, participant_id=participant_id,
             organization_ref=f"organization:{pilot.organization_id}", adapter=adapter,
             registered_project=True,
         )
-        await self.publish_context_snapshot(identity, assignment_id=assignment.id)
+        return await self.launch_assigned_assessment(
+            identity, assignment_id=assignment.id, target=pilot, adapter=adapter,
+        )
+
+    async def launch_assigned_assessment(
+        self,
+        identity: TelegramIdentity,
+        *,
+        assignment_id: int,
+        target: AssessmentLaunchTarget,
+        adapter: Agent4KPort,
+    ) -> AssessmentContextPreparationView:
+        await self.publish_context_snapshot(identity, assignment_id=assignment_id)
         preparation = await self.prepare_external_context(
-            identity, assignment_id=assignment.id, adapter=adapter,
-            expected_organization_id=pilot.organization_id,
+            identity, assignment_id=assignment_id, adapter=adapter,
+            expected_organization_id=target.organization_id,
         )
         if (
             preparation.status != "awaiting_admission"
@@ -553,24 +566,29 @@ class AssessmentService:
         ):
             return preparation
         compatible = await self.list_compatible_programs(
-            identity, assignment_id=assignment.id, adapter=adapter,
+            identity, assignment_id=assignment_id, adapter=adapter,
         )
         approved = [
             item for item in compatible
-            if item.code == pilot.program_code and item.version == pilot.program_version
+            if item.code == target.program_code and item.version == target.program_version
         ]
         if len(approved) != 1:
             raise AssessmentError(
-                f"Назначение создано. Оператору нужно проверить допуск программы "
-                f"{pilot.program_code} v{pilot.program_version} для этого проекта."
+                f"Нужно проверить допуск программы "
+                f"{target.program_code} v{target.program_version} для этого проекта."
             )
-        await self.connect_compatible_program(
-            identity, assignment_id=assignment.id, program_definition_id=approved[0].id,
+        option = approved[0]
+        connected = await self.connect_compatible_program(
+            identity, assignment_id=assignment_id, program_definition_id=option.id,
             adapter=adapter,
         )
+        if (connected.program_definition_id, connected.program_code, connected.program_version) != (
+            option.id, option.code, option.version,
+        ):
+            raise AssessmentError("4К вернул другую программу. Проверьте подключение.")
         return await self.prepare_external_context(
-            identity, assignment_id=assignment.id, adapter=adapter,
-            expected_organization_id=pilot.organization_id,
+            identity, assignment_id=assignment_id, adapter=adapter,
+            expected_organization_id=target.organization_id,
         )
 
     async def publish_context_snapshot(

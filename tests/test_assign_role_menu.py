@@ -1,9 +1,17 @@
 from types import SimpleNamespace
 
+import pytest
+
 import app.bot as bot_module
-from app.application.assessments import AssessmentAssignmentView, AssessmentSelection
+from app.application.assessments import (
+    AssessmentAssignmentView,
+    AssessmentContextPreparationView,
+    AssessmentError,
+    AssessmentSelection,
+)
 from app.application.roles import RoleAssignmentResult, RoleView
 from app.bot import ParticipantWizard, assign_role, assign_role_choice, choice_keyboard
+from app.config import AssessmentLaunchTarget
 
 
 class FakeState:
@@ -81,11 +89,21 @@ class FakeRoles:
         return RoleAssignmentResult(42, "business_analyst", 1, True, True)
 
 
+@pytest.mark.parametrize("launch", ["manual", "preparing", "profile", "unavailable"])
 async def test_assign_assessment_menu_uses_active_participant_and_pinned_versions(
-    monkeypatch,
+    monkeypatch, launch,
 ) -> None:
     monkeypatch.setattr(bot_module, "Message", FakeMessage)
     calls = []
+    launched = []
+    adapter = object()
+    targets = () if launch == "manual" else (
+        AssessmentLaunchTarget(
+            project_code="PRJ-1", organization_id=31, spec_checksum="a" * 64,
+            project_role_code="business_analyst", role_profile_version_id=2,
+            program_code="student-4k", program_version="2.3",
+        ),
+    )
 
     class Projects:
         async def ensure_actor(self, identity):
@@ -116,6 +134,17 @@ async def test_assign_assessment_menu_uses_active_participant_and_pinned_version
                 7, "PRJ-1", "business_analyst", 2, 3, "assigned", 4, 0, 4, False, False,
             )
 
+        async def launch_assigned_assessment(self, identity, **kwargs):
+            launched.append(kwargs)
+            if launch == "unavailable":
+                raise AssessmentError("4К недоступен.")
+            if launch == "profile":
+                return AssessmentContextPreparationView(
+                    7, "op-7", "awaiting_admission",
+                    ("PERSONALIZED_PROFILE_NOT_CONFIRMED",), None,
+                )
+            return AssessmentContextPreparationView(7, "op-7", "preparing", (), None)
+
     message = FakeMessage()
     state = FakeState()
     projects, participants, assessments = Projects(), Participants(), Assessments()
@@ -124,7 +153,9 @@ async def test_assign_assessment_menu_uses_active_participant_and_pinned_version
     )
     token = state.data["token"]
     stale = FakeCallback(message, "as:old:project:0")
-    await bot_module.assign_assessment_choice(stale, state, projects, participants, assessments)
+    await bot_module.assign_assessment_choice(
+        stale, state, projects, participants, assessments, adapter, targets,
+    )
     assert "устарел" in stale.alerts[0]
     assert calls == []
 
@@ -139,7 +170,7 @@ async def test_assign_assessment_menu_uses_active_participant_and_pinned_version
     ):
         callback = FakeCallback(message, f"as:{token}:{stage}:0")
         await bot_module.assign_assessment_choice(
-            callback, state, projects, participants, assessments,
+            callback, state, projects, participants, assessments, adapter, targets,
         )
         assert callback.alerts == [None]
         if expected is not None:
@@ -149,8 +180,20 @@ async def test_assign_assessment_menu_uses_active_participant_and_pinned_version
     assert calls == [{
         "project_code": "PRJ-1", "participant_id": 42, "role_code": "business_analyst",
         "selection": AssessmentSelection(spec_version=3, role_version=2),
+        "launch_target": targets[0] if targets else None,
     }]
-    assert "/publish_context 7" in message.answers[-1][0]
+    reply = message.answers[-1][0]
+    if targets:
+        assert launched == [{"assignment_id": 7, "target": targets[0], "adapter": adapter}]
+    else:
+        assert not launched
+    expected = {
+        "manual": "/publish_context 7",
+        "preparing": "/get_case 7",
+        "profile": "подтвердить профиль",
+        "unavailable": "Оценка назначена (№7)",
+    }
+    assert expected[launch] in reply
 
     await bot_module.assign_assessment(
         message, SimpleNamespace(args="PRJ-1 42 business_analyst"), assessments, state, projects,

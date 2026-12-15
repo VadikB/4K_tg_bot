@@ -24,6 +24,7 @@ from aiogram.utils.deep_linking import create_start_link
 
 from app.application.assessments import (
     AssessmentAssignmentView,
+    AssessmentContextPreparationView,
     AssessmentError,
     AssessmentSelection,
     AssessmentService,
@@ -43,7 +44,7 @@ from app.application.projects import (
     TelegramIdentity,
 )
 from app.application.roles import RoleError, RoleService, RoleView
-from app.config import SingleParticipantAssessmentPilot
+from app.config import AssessmentLaunchTarget, SingleParticipantAssessmentPilot
 from app.integrations.agent4k import (
     Agent4KPort,
     Agent4KUnavailableError,
@@ -1390,6 +1391,8 @@ async def assign_assessment_choice(
     project_service: ProjectService,
     participant_service: ParticipantService,
     assessment_service: AssessmentService,
+    agent4k_adapter: Agent4KPort,
+    assessment_menu_launch_targets: tuple[AssessmentLaunchTarget, ...] = (),
 ) -> None:
     if not isinstance(callback.message, Message) or callback.message.chat.type != "private":
         await callback.answer("Откройте личный чат с ботом.", show_alert=True)
@@ -1427,6 +1430,11 @@ async def assign_assessment_choice(
     value = items[int(selected)][1]
     actor = callback.from_user
     identity = TelegramIdentity(actor.id, actor.full_name, actor.username)
+    target = next(
+        (item for item in assessment_menu_launch_targets
+         if item.project_code == data.get("project_code")),
+        None,
+    )
     try:
         if stage == "project":
             user, is_admin = await project_service.ensure_actor(identity)
@@ -1453,6 +1461,8 @@ async def assign_assessment_choice(
             spec_version, roles = await assessment_service.list_assignment_choices(
                 identity, project_code=data["project_code"], participant_id=int(value),
             )
+            if target:
+                roles = [role for role in roles if role.code == target.project_role_code]
             if not roles:
                 raise AssessmentError(
                     "Для участника пока нет роли с сопоставлением 4К. "
@@ -1469,18 +1479,54 @@ async def assign_assessment_choice(
                 reply_markup=choice_keyboard(choices, data["token"], "role", prefix="as"),
             )
         else:
+            await callback.answer()
             result = await assessment_service.assign(
                 identity, project_code=data["project_code"],
                 participant_id=data["participant_id"], role_code=value,
                 selection=AssessmentSelection(data["spec_version"], data["role_versions"][value]),
+                launch_target=target,
             )
             await state.clear()
-            await callback.message.answer(assessment_assignment_text(result))
+            if target is None:
+                await callback.message.answer(assessment_assignment_text(result))
+                return
+            try:
+                preparation = await assessment_service.launch_assigned_assessment(
+                    identity, assignment_id=result.id, target=target, adapter=agent4k_adapter,
+                )
+            except (AssessmentError, AccessDeniedError, ValueError, OSError) as exc:
+                await callback.message.answer(
+                    f"Оценка назначена (№{result.id}). Подготовку завершить не удалось.\n"
+                    f"{exc}\nДля повтора выберите того же участника через /assign_assessment."
+                )
+                return
+            await callback.message.answer(assessment_menu_launch_text(preparation))
+            return
     except (AssessmentError, AccessDeniedError, ValueError, OSError) as exc:
         await state.clear()
-        await callback.answer(str(exc), show_alert=True)
+        if stage == "role":
+            await callback.message.answer(str(exc))
+        else:
+            await callback.answer(str(exc), show_alert=True)
         return
     await callback.answer()
+
+
+def assessment_menu_launch_text(result: AssessmentContextPreparationView) -> str:
+    summary = f"Оценка назначена (№{result.assignment_id}). Контекст опубликован."
+    participant_command = f"Участник может открыть /get_case {result.assignment_id}."
+    if result.status == "prepared":
+        return f"{summary}\nЦикл 4К подготовлен. {participant_command}"
+    if result.status == "preparing":
+        return f"{summary}\n4К готовит первый кейс. {participant_command}"
+    if set(result.reasons) == {"PERSONALIZED_PROFILE_NOT_CONFIRMED"}:
+        return f"{summary}\n{participant_command} Для продолжения нужно подтвердить профиль."
+    reasons = ", ".join(result.reasons)
+    return (
+        f"{summary}\n4К ожидает выполнения условий допуска"
+        + (f" ({reasons})." if reasons else ".")
+        + "\nПосле устранения причин снова выберите участника через /assign_assessment."
+    )
 
 
 @router.message(Command("publish_context"))
@@ -1918,6 +1964,7 @@ def build_dispatcher(
     agent4k_adapter: Agent4KPort,
     default_project_timezone: str,
     single_participant_assessment_pilot: SingleParticipantAssessmentPilot | None = None,
+    assessment_menu_launch_targets: tuple[AssessmentLaunchTarget, ...] = (),
 ) -> Dispatcher:
     dispatcher = Dispatcher(
         project_service=project_service,
@@ -1927,6 +1974,7 @@ def build_dispatcher(
         agent4k_adapter=agent4k_adapter,
         default_project_timezone=default_project_timezone,
         single_participant_assessment_pilot=single_participant_assessment_pilot,
+        assessment_menu_launch_targets=assessment_menu_launch_targets,
     )
     dispatcher.include_router(router)
     return dispatcher

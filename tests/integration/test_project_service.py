@@ -1528,7 +1528,10 @@ async def test_single_participant_pilot_resumes_same_assignment(database_url: st
             )
 
         async def list_educational_programs(self, *, assignment_ref):
-            options = [EducationalProgramOption(7, "other", "2.3", "Другая программа", "a" * 64)]
+            options = [
+                EducationalProgramOption(7, "other", "2.3", "Другая программа", "a" * 64),
+                EducationalProgramOption(8, "student-4k", "2.2", "Старая версия", "a" * 64),
+            ]
             if self.program_published:
                 options.append(EducationalProgramOption(
                     55, "student-4k", "2.3", "Пилотная программа", "b" * 64,
@@ -1538,7 +1541,9 @@ async def test_single_participant_pilot_resumes_same_assignment(database_url: st
         async def connect_educational_program(self, **kwargs):
             assert kwargs["program_definition_id"] == 55
             self.connected = True
-            return await super().connect_educational_program(**kwargs)
+            return replace(
+                await super().connect_educational_program(**kwargs), program_version="2.3",
+            )
 
     adapter = PilotAdapter()
     pilot = SingleParticipantAssessmentPilot(
