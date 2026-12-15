@@ -22,7 +22,13 @@ from aiogram.types import (
 )
 from aiogram.utils.deep_linking import create_start_link
 
-from app.application.assessments import AssessmentError, AssessmentService, AssessmentSpecDraft
+from app.application.assessments import (
+    AssessmentAssignmentView,
+    AssessmentError,
+    AssessmentSelection,
+    AssessmentService,
+    AssessmentSpecDraft,
+)
 from app.application.participants import (
     InvitationError,
     ParticipantIdentityNotReadyError,
@@ -100,6 +106,12 @@ class FeedbackWizard(StatesGroup):
 
 
 class AssignRoleWizard(StatesGroup):
+    project = State()
+    participant = State()
+    role = State()
+
+
+class AssignAssessmentWizard(StatesGroup):
     project = State()
     participant = State()
     role = State()
@@ -286,7 +298,7 @@ async def help_command(message: Message) -> None:
         "/new_spec — выбрать конфигурацию 4К и настроить оценку проекта\n"
         "/publish_spec PROJECT — опубликовать спецификацию\n"
         "/specs PROJECT — версии спецификации\n"
-        "/assign_assessment PROJECT PARTICIPANT_ID ROLE — назначить оценку\n"
+        "/assign_assessment — назначить оценку через меню\n"
         "/publish_context ASSIGNMENT_ID — зафиксировать контекст назначения\n"
         "/prepare_cycle ASSIGNMENT_ID — проверить admission и подготовку Cycle\n"
         "/admission_programs ASSIGNMENT_ID — совместимые программы 4К\n"
@@ -1313,10 +1325,40 @@ async def specs(
 
 @router.message(Command("assign_assessment"))
 async def assign_assessment(
-    message: Message, command: CommandObject, assessment_service: AssessmentService
+    message: Message,
+    command: CommandObject,
+    assessment_service: AssessmentService,
+    state: FSMContext,
+    project_service: ProjectService,
 ) -> None:
     parts = (command.args or "").split()
-    if len(parts) != 3 or not parts[1].isdigit():
+    if not parts:
+        if message.chat.type != "private":
+            await message.answer("Назначение оценки доступно в личном чате с ботом.")
+            return
+        identity = identity_from_message(message)
+        actor, is_admin = await project_service.ensure_actor(identity)
+        if not is_admin:
+            await message.answer("Назначать оценку может только администратор.")
+            return
+        items = [
+            (f"{project.code} — {project.name}", project.code)
+            for project in await project_service.list_projects(identity)
+            if project.created_by_user_id == actor.id
+        ]
+        if not items:
+            await message.answer("У вас пока нет проектов для назначения оценки.")
+            return
+        await state.clear()
+        token = uuid4().hex[:12]
+        await state.update_data(token=token, projects=items)
+        await state.set_state(AssignAssessmentWizard.project)
+        await message.answer(
+            "Выберите проект:",
+            reply_markup=choice_keyboard(items, token, "project", prefix="as"),
+        )
+        return
+    if len(parts) != 3 or not parts[1].isascii() or not parts[1].isdecimal():
         await message.answer("Формат: /assign_assessment PROJECT_CODE PARTICIPANT_ID ROLE_CODE")
         return
     try:
@@ -1329,12 +1371,116 @@ async def assign_assessment(
     except (AssessmentError, AccessDeniedError) as exc:
         await message.answer(str(exc))
         return
-    await message.answer(
+    await message.answer(assessment_assignment_text(result))
+
+
+def assessment_assignment_text(result: AssessmentAssignmentView) -> str:
+    return (
         f"Оценка назначена: {result.project_code}, роль {result.role_code} "
         f"v{result.role_version}, спецификация v{result.spec_version}.\n"
         "Cycle 4К ещё не создан.\n"
         f"Зафиксировать контекст: /publish_context {result.id}"
     )
+
+
+@router.callback_query(F.data.startswith("as:"))
+async def assign_assessment_choice(
+    callback: CallbackQuery,
+    state: FSMContext,
+    project_service: ProjectService,
+    participant_service: ParticipantService,
+    assessment_service: AssessmentService,
+) -> None:
+    if not isinstance(callback.message, Message) or callback.message.chat.type != "private":
+        await callback.answer("Откройте личный чат с ботом.", show_alert=True)
+        return
+    parts = (callback.data or "").split(":")
+    data = await state.get_data()
+    stages = {
+        "project": AssignAssessmentWizard.project.state,
+        "participant": AssignAssessmentWizard.participant.state,
+        "role": AssignAssessmentWizard.role.state,
+    }
+    if (
+        len(parts) != 4 or parts[0] != "as" or parts[1] != data.get("token")
+        or parts[2] not in stages or await state.get_state() != stages[parts[2]]
+    ):
+        await callback.answer(
+            "Список устарел. Откройте /assign_assessment заново.", show_alert=True,
+        )
+        return
+    stage, selected = parts[2:]
+    items = data[f"{stage}s"]
+    if selected.startswith("p") and selected[1:].isascii() and selected[1:].isdecimal():
+        page = int(selected[1:])
+        if page * CHOICE_PAGE_SIZE >= len(items):
+            await callback.answer("Страница недоступна.", show_alert=True)
+            return
+        await callback.message.edit_reply_markup(
+            reply_markup=choice_keyboard(items, data["token"], stage, page, prefix="as")
+        )
+        await callback.answer()
+        return
+    if not selected.isascii() or not selected.isdecimal() or int(selected) >= len(items):
+        await callback.answer("Пункт недоступен.", show_alert=True)
+        return
+    value = items[int(selected)][1]
+    actor = callback.from_user
+    identity = TelegramIdentity(actor.id, actor.full_name, actor.username)
+    try:
+        if stage == "project":
+            user, is_admin = await project_service.ensure_actor(identity)
+            projects = await project_service.list_projects(identity)
+            if not is_admin or not any(
+                project.code == value and project.created_by_user_id == user.id
+                for project in projects
+            ):
+                raise AccessDeniedError("Проект больше недоступен.")
+            participants = await participant_service.list_participants(identity, project_code=value)
+            choices = [
+                (f"ID {item.id} — {item.display_name}", str(item.id))
+                for item in participants if item.status == "active"
+            ]
+            if not choices:
+                raise AssessmentError("В проекте пока нет активных участников.")
+            await state.update_data(project_code=value, participants=choices)
+            await state.set_state(AssignAssessmentWizard.participant)
+            await callback.message.answer(
+                "Выберите участника:",
+                reply_markup=choice_keyboard(choices, data["token"], "participant", prefix="as"),
+            )
+        elif stage == "participant":
+            spec_version, roles = await assessment_service.list_assignment_choices(
+                identity, project_code=data["project_code"], participant_id=int(value),
+            )
+            if not roles:
+                raise AssessmentError(
+                    "Для участника пока нет роли с сопоставлением 4К. "
+                    "Проверьте /assign_role и /map_role."
+                )
+            choices = [(f"{role.name} (v{role.version})", role.code) for role in roles]
+            await state.update_data(
+                participant_id=int(value), roles=choices, spec_version=spec_version,
+                role_versions={role.code: role.version for role in roles},
+            )
+            await state.set_state(AssignAssessmentWizard.role)
+            await callback.message.answer(
+                f"Выберите роль для оценки по спецификации v{spec_version}:",
+                reply_markup=choice_keyboard(choices, data["token"], "role", prefix="as"),
+            )
+        else:
+            result = await assessment_service.assign(
+                identity, project_code=data["project_code"],
+                participant_id=data["participant_id"], role_code=value,
+                selection=AssessmentSelection(data["spec_version"], data["role_versions"][value]),
+            )
+            await state.clear()
+            await callback.message.answer(assessment_assignment_text(result))
+    except (AssessmentError, AccessDeniedError, ValueError, OSError) as exc:
+        await state.clear()
+        await callback.answer(str(exc), show_alert=True)
+        return
+    await callback.answer()
 
 
 @router.message(Command("publish_context"))
