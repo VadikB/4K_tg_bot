@@ -11,7 +11,7 @@ class IntegrationMode(StrEnum):
     HTTP = "http"
 
 
-class SingleParticipantAssessmentPilot(BaseModel):
+class AssessmentLaunchTarget(BaseModel):
     project_code: str = Field(pattern=r"^[A-Z0-9][A-Z0-9_-]{2,46}$")
     organization_id: int = Field(gt=0)
     spec_checksum: str = Field(pattern=r"^[a-f0-9]{64}$")
@@ -19,6 +19,10 @@ class SingleParticipantAssessmentPilot(BaseModel):
     role_profile_version_id: int = Field(gt=0)
     program_code: str = Field(min_length=1)
     program_version: str = Field(min_length=1)
+
+
+class SingleParticipantAssessmentPilot(AssessmentLaunchTarget):
+    pass
 
 
 class Settings(BaseSettings):
@@ -33,6 +37,7 @@ class Settings(BaseSettings):
     agent4k_organization_ref: str = ""
     agent4k_integration_mode: IntegrationMode = IntegrationMode.DISABLED
     single_participant_assessment_pilot: SingleParticipantAssessmentPilot | None = None
+    assessment_menu_launch_targets: tuple[AssessmentLaunchTarget, ...] = ()
     bootstrap_admin_telegram_ids: tuple[int, ...] = ()
     superadmin_telegram_ids: tuple[int, ...] = ()
     default_project_timezone: str = "Europe/Moscow"
@@ -53,6 +58,14 @@ class Settings(BaseSettings):
             and self.agent4k_integration_mode is not IntegrationMode.HTTP
         ):
             raise ValueError("Single-participant assessment pilot requires HTTP integration")
+        if (
+            self.assessment_menu_launch_targets
+            and self.agent4k_integration_mode is not IntegrationMode.HTTP
+        ):
+            raise ValueError("Assessment menu automatic launch requires HTTP integration")
+        project_codes = [target.project_code for target in self.assessment_menu_launch_targets]
+        if len(project_codes) != len(set(project_codes)):
+            raise ValueError("Assessment menu automatic launch requires one target per project")
         if self.agent4k_integration_mode is IntegrationMode.HTTP:
             if not self.agent4k_api_url or not self.agent4k_api_token:
                 raise ValueError("HTTP integration requires AGENT4K_API_URL and AGENT4K_API_TOKEN")
