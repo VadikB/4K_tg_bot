@@ -472,6 +472,7 @@ async def assign_pilot_assessment(
     callback: CallbackQuery,
     assessment_service: AssessmentService,
     participant_service: ParticipantService,
+    role_service: RoleService,
     agent4k_adapter: Agent4KPort,
     single_participant_assessment_pilot: SingleParticipantAssessmentPilot | None = None,
 ) -> None:
@@ -487,12 +488,13 @@ async def assign_pilot_assessment(
     identity = TelegramIdentity(actor.id, actor.full_name, actor.username)
     try:
         result = await assessment_service.start_single_participant_pilot(
-            identity, pilot=pilot, participants=participant_service, adapter=agent4k_adapter,
+            identity, pilot=pilot, participants=participant_service, roles=role_service,
+            adapter=agent4k_adapter,
         )
     except Agent4KUnavailableError:
         await callback.message.answer("4К временно недоступен. Повторите назначение позже.")
         return
-    except (AssessmentError, AccessDeniedError, ParticipantIdentityNotReadyError) as exc:
+    except (AssessmentError, RoleError, AccessDeniedError, ParticipantIdentityNotReadyError) as exc:
         await callback.message.answer(str(exc))
         return
     if result.status == "prepared":
