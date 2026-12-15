@@ -9,8 +9,10 @@ from app.bot import (
     case_command,
     channel_text_answer,
     progress,
+    projects,
     router,
 )
+from app.config import SingleParticipantAssessmentPilot
 from app.integrations.agent4k import (
     ChannelNextAction,
     ChannelProgress,
@@ -103,6 +105,33 @@ class FakeChannelService:
         self.submissions.append(kwargs)
         return SubmittedChannelInput(assignment_id=7, state=channel_state(revision=4))
 
+
+async def test_pilot_button_appears_only_in_owners_private_project_card() -> None:
+    class ProjectCards:
+        async def ensure_actor(self, identity):
+            return SimpleNamespace(id=identity.telegram_user_id), True
+
+        async def list_projects(self, identity):
+            return [SimpleNamespace(
+                code="PRJ-SYNTHETIC", name="Проект", course="Курс",
+                status="active", created_by_user_id=2002,
+            )]
+
+    pilot = SingleParticipantAssessmentPilot(
+        project_code="PRJ-SYNTHETIC", organization_id=31, spec_checksum="a" * 64,
+        project_role_code="business_analyst", role_profile_version_id=17,
+        program_code="student-4k", program_version="2.3",
+    )
+    message = FakeMessage("/projects")
+    await projects(message, ProjectCards(), pilot)  # type: ignore[arg-type]
+    assert message.markup.inline_keyboard[0][0].text == "Назначить оценку 4К"
+    message.from_user.id = 2003
+    await projects(message, ProjectCards(), pilot)  # type: ignore[arg-type]
+    assert message.markup is None
+    message.from_user.id = 2002
+    message.chat.type = "group"
+    await projects(message, ProjectCards(), pilot)  # type: ignore[arg-type]
+    assert message.markup is None
 
 def test_get_case_appears_in_telegram_commands_and_uses_case_handler() -> None:
     assert "get_case" in [item.command for item in bot_commands()]

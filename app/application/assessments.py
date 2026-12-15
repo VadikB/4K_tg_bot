@@ -8,12 +8,14 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.application.participants import ParticipantService
 from app.application.projects import (
     AccessDeniedError,
     TelegramIdentity,
     normalize_project_code,
 )
 from app.application.roles import definition_checksum
+from app.config import SingleParticipantAssessmentPilot
 from app.integrations.agent4k import (
     Agent4KChannelActionError,
     Agent4KPort,
@@ -324,6 +326,7 @@ class AssessmentService:
         project_code: str,
         participant_id: int,
         role_code: str,
+        pilot: SingleParticipantAssessmentPilot | None = None,
     ) -> AssessmentAssignmentView:
         from app.role_catalog import load_role_catalog
 
@@ -332,7 +335,9 @@ class AssessmentService:
         async with self._session_factory.begin() as session:
             actor = await _require_admin(session, identity)
             project = await _project(session, project_code)
-            participant = await session.get(ProjectParticipant, participant_id)
+            participant = await session.get(
+                ProjectParticipant, participant_id, with_for_update=True,
+            )
             if participant is None or participant.project_id != project.id:
                 raise AssessmentError("Участник не найден в этом проекте.")
             spec = await session.scalar(
@@ -345,6 +350,14 @@ class AssessmentService:
             )
             if spec is None:
                 raise AssessmentError("У проекта нет опубликованной спецификации.")
+            if pilot and (
+                project.code != pilot.project_code
+                or project.created_by_user_id != actor.id
+                or participant.status != "active"
+                or spec.checksum != pilot.spec_checksum
+                or definition_checksum(dict(spec.snapshot_json)) != spec.checksum
+            ):
+                raise AssessmentError("Настройки пилотного назначения изменились.")
             role_version = await session.scalar(
                 select(ProjectRoleVersion)
                 .join(ParticipantRole)
@@ -370,6 +383,13 @@ class AssessmentService:
                 raise AssessmentError(
                     "Оценка для этой роли ожидает сопоставления с опубликованной ролью 4К."
                 )
+            target_role_id = (
+                binding.agent4k_role_profile_version_id
+                if binding is not None
+                else role_version.agent4k_role_profile_version_id
+            )
+            if pilot and target_role_id != pilot.role_profile_version_id:
+                raise AssessmentError("Для пилота требуется утверждённое сопоставление роли 4К.")
             assignment = await session.scalar(
                 select(AssessmentAssignment).where(
                     AssessmentAssignment.participant_id == participant.id,
@@ -377,6 +397,11 @@ class AssessmentService:
                     AssessmentAssignment.project_role_version_id == role_version.id,
                 )
             )
+            if pilot and assignment is not None and (
+                assignment.status not in {"assigned", "active"}
+                or assignment.role_profile_binding_id != (binding.id if binding else None)
+            ):
+                raise AssessmentError("Проверьте ранее созданное назначение в пилотном проекте.")
             if assignment is None:
                 assignment = AssessmentAssignment(
                     participant_id=participant.id,
@@ -410,6 +435,72 @@ class AssessmentService:
                 assignment.status, spec.required_case_count, 0, spec.required_case_count,
                 False, assignment.external_cycle_id is not None,
             )
+
+    async def start_single_participant_pilot(
+        self,
+        identity: TelegramIdentity,
+        *,
+        pilot: SingleParticipantAssessmentPilot,
+        participants: ParticipantService,
+        adapter: Agent4KPort,
+    ) -> AssessmentContextPreparationView:
+        async with self._session_factory() as session:
+            actor = await _require_admin(session, identity)
+            project = await _project(session, pilot.project_code)
+            if project.created_by_user_id != actor.id:
+                raise AccessDeniedError("Назначение доступно владельцу проекта.")
+            active_ids = list(await session.scalars(
+                select(ProjectParticipant.id)
+                .join(User, User.id == ProjectParticipant.user_id)
+                .where(
+                    ProjectParticipant.project_id == project.id,
+                    ProjectParticipant.status == "active",
+                    User.is_active.is_(True),
+                )
+                .limit(2)
+            ))
+        if len(active_ids) != 1:
+            raise AssessmentError("Для пилота нужен один активный участник.")
+        participant_id = active_ids[0]
+        assignment = await self.assign(
+            identity, project_code=pilot.project_code, participant_id=participant_id,
+            role_code=pilot.project_role_code, pilot=pilot,
+        )
+        await participants.link_assessment_subject(
+            identity, project_code=pilot.project_code, participant_id=participant_id,
+            organization_ref=f"organization:{pilot.organization_id}", adapter=adapter,
+            registered_project=True,
+        )
+        await self.publish_context_snapshot(identity, assignment_id=assignment.id)
+        preparation = await self.prepare_external_context(
+            identity, assignment_id=assignment.id, adapter=adapter,
+            expected_organization_id=pilot.organization_id,
+        )
+        if (
+            preparation.status != "awaiting_admission"
+            or "PROGRAM_NOT_CONNECTED" not in preparation.reasons
+        ):
+            return preparation
+        compatible = await self.list_compatible_programs(
+            identity, assignment_id=assignment.id, adapter=adapter,
+        )
+        approved = [
+            item for item in compatible
+            if item.code == pilot.program_code and item.version == pilot.program_version
+        ]
+        if len(approved) != 1:
+            raise AssessmentError(
+                f"Назначение создано. Оператору нужно проверить допуск программы "
+                f"{pilot.program_code} v{pilot.program_version} для этого проекта."
+            )
+        await self.connect_compatible_program(
+            identity, assignment_id=assignment.id, program_definition_id=approved[0].id,
+            adapter=adapter,
+        )
+        return await self.prepare_external_context(
+            identity, assignment_id=assignment.id, adapter=adapter,
+            expected_organization_id=pilot.organization_id,
+        )
 
     async def publish_context_snapshot(
         self, identity: TelegramIdentity, *, assignment_id: int
@@ -596,6 +687,7 @@ class AssessmentService:
         *,
         assignment_id: int,
         adapter: Agent4KPort,
+        expected_organization_id: int | None = None,
     ) -> AssessmentContextPreparationView:
         async with self._session_factory() as session:
             await _require_admin(session, identity)
@@ -624,6 +716,11 @@ class AssessmentService:
             raise AssessmentError("4К недоступен; подготовку можно повторить позже.") from exc
         if external.assignment_ref != str(snapshot["assignment_ref"]):
             raise AssessmentError("4К вернул другой assignment_ref.")
+        if (
+            expected_organization_id is not None
+            and external.organization_id != expected_organization_id
+        ):
+            raise AssessmentError("4К вернул другую организацию. Проверьте настройку проекта.")
         if external.status == "prepared" and not external.cycle_id:
             raise AssessmentError("4К вернул prepared без cycle_id.")
 

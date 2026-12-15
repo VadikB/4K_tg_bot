@@ -113,6 +113,7 @@ class ParticipantService:
         participant_id: int,
         organization_ref: str,
         adapter: Agent4KPort,
+        registered_project: bool = False,
     ) -> str:
         if not organization_ref:
             raise ParticipantIdentityNotReadyError("Не настроен тестовый контур 4К.")
@@ -144,9 +145,13 @@ class ParticipantService:
             assert subject is not None
             if existing_subject and participant.agent4k_linked_at is not None:
                 return subject
+            project_scope = (
+                {"project_ref": f"project:{project.id}", "project_code": project.code}
+                if registered_project else {}
+            )
         # Commit the random key BEFORE HTTP; a timeout always reuses this key.
         await adapter.resolve_subject(
-            external_subject_ref=subject, organization_ref=organization_ref
+            external_subject_ref=subject, organization_ref=organization_ref, **project_scope
         )
         async with self._session_factory.begin() as session:
             await _require_admin(session, identity)
