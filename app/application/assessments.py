@@ -14,7 +14,7 @@ from app.application.projects import (
     TelegramIdentity,
     normalize_project_code,
 )
-from app.application.roles import definition_checksum
+from app.application.roles import RoleView, definition_checksum
 from app.config import SingleParticipantAssessmentPilot
 from app.integrations.agent4k import (
     Agent4KChannelActionError,
@@ -42,6 +42,7 @@ from app.models import (
     User,
     UserSystemRole,
 )
+from app.role_catalog import load_role_catalog
 
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 RECIPIENT_POLICIES = frozenset({"participant", "instructor", "participant_and_instructor"})
@@ -86,6 +87,12 @@ class AssessmentAssignmentView:
     remaining_cases: int | None
     has_active_case: bool
     runtime_connected: bool
+
+
+@dataclass(frozen=True)
+class AssessmentSelection:
+    spec_version: int
+    role_version: int
 
 
 @dataclass(frozen=True)
@@ -169,6 +176,35 @@ async def _project(session: AsyncSession, code: str) -> Project:
     if project is None:
         raise AssessmentError("Проект с таким кодом не найден.")
     return project
+
+
+async def _published_spec(session: AsyncSession, project_id: int) -> ProjectAssessmentSpec | None:
+    return await session.scalar(
+        select(ProjectAssessmentSpec)
+        .where(
+            ProjectAssessmentSpec.project_id == project_id,
+            ProjectAssessmentSpec.status == "published",
+        )
+        .order_by(ProjectAssessmentSpec.version.desc())
+    )
+
+
+async def _assigned_role_versions(
+    session: AsyncSession, *, participant_id: int, role_code: str | None = None,
+) -> list[tuple[ProjectRoleVersion, ProjectRole]]:
+    query = (
+        select(ProjectRoleVersion, ProjectRole)
+        .join(ParticipantRole, ParticipantRole.project_role_version_id == ProjectRoleVersion.id)
+        .join(ProjectRole, ProjectRole.id == ProjectRoleVersion.project_role_id)
+        .where(
+            ParticipantRole.participant_id == participant_id,
+            ProjectRoleVersion.status == "published",
+        )
+        .order_by(ProjectRoleVersion.version.desc())
+    )
+    if role_code is not None:
+        query = query.where(ProjectRole.code == role_code.strip().lower()).limit(1)
+    return [(version, role) for version, role in await session.execute(query)]
 
 
 def _period(
@@ -319,6 +355,49 @@ class AssessmentService:
                 str(spec.snapshot_json["runtime_admission"]),
             )
 
+    async def list_assignment_choices(
+        self, identity: TelegramIdentity, *, project_code: str, participant_id: int,
+    ) -> tuple[int, list[RoleView]]:
+        catalog = load_role_catalog()
+        async with self._session_factory() as session:
+            actor = await _require_admin(session, identity)
+            project = await _project(session, project_code)
+            if project.created_by_user_id != actor.id:
+                raise AccessDeniedError("Назначение доступно владельцу проекта.")
+            participant = await session.get(ProjectParticipant, participant_id)
+            if (
+                participant is None or participant.project_id != project.id
+                or participant.status != "active"
+            ):
+                raise AssessmentError("Активный участник не найден в проекте.")
+            spec = await _published_spec(session, project.id)
+            if spec is None:
+                raise AssessmentError(
+                    "У проекта нет опубликованной спецификации. Откройте /new_spec."
+                )
+            rows = await _assigned_role_versions(session, participant_id=participant.id)
+            latest: dict[str, tuple[ProjectRoleVersion, str]] = {}
+            for version, role in rows:
+                if catalog.find(role.code):
+                    latest.setdefault(role.code, (version, role.name))
+            if not latest:
+                return spec.version, []
+            mapped_ids = set(await session.scalars(
+                select(RoleProfileBinding.project_role_version_id).where(
+                    RoleProfileBinding.project_role_version_id.in_(
+                        [version.id for version, _ in latest.values()]
+                    )
+                )
+            ))
+            return spec.version, [
+                RoleView(code, name, version.version, version.status, version.checksum)
+                for code, (version, name) in sorted(latest.items())
+                if version.id in mapped_ids or (
+                    version.agent4k_role_profile_version_id is not None
+                    and version.agent4k_role_profile_checksum is not None
+                )
+            ]
+
     async def assign(
         self,
         identity: TelegramIdentity,
@@ -327,9 +406,8 @@ class AssessmentService:
         participant_id: int,
         role_code: str,
         pilot: SingleParticipantAssessmentPilot | None = None,
+        selection: AssessmentSelection | None = None,
     ) -> AssessmentAssignmentView:
-        from app.role_catalog import load_role_catalog
-
         if load_role_catalog().find(role_code) is None:
             raise AssessmentError("Для этой роли оценка в текущем семестре не предусмотрена.")
         async with self._session_factory.begin() as session:
@@ -340,16 +418,17 @@ class AssessmentService:
             )
             if participant is None or participant.project_id != project.id:
                 raise AssessmentError("Участник не найден в этом проекте.")
-            spec = await session.scalar(
-                select(ProjectAssessmentSpec)
-                .where(
-                    ProjectAssessmentSpec.project_id == project.id,
-                    ProjectAssessmentSpec.status == "published",
-                )
-                .order_by(ProjectAssessmentSpec.version.desc())
-            )
+            if selection and project.created_by_user_id != actor.id:
+                raise AccessDeniedError("Назначение доступно владельцу проекта.")
+            if selection and participant.status != "active":
+                raise AssessmentError("Участник больше не активен в проекте.")
+            spec = await _published_spec(session, project.id)
             if spec is None:
                 raise AssessmentError("У проекта нет опубликованной спецификации.")
+            if selection and spec.version != selection.spec_version:
+                raise AssessmentError(
+                    "Спецификация изменилась. Откройте /assign_assessment заново."
+                )
             if pilot and (
                 project.code != pilot.project_code
                 or project.created_by_user_id != actor.id
@@ -358,19 +437,14 @@ class AssessmentService:
                 or definition_checksum(dict(spec.snapshot_json)) != spec.checksum
             ):
                 raise AssessmentError("Настройки пилотного назначения изменились.")
-            role_version = await session.scalar(
-                select(ProjectRoleVersion)
-                .join(ParticipantRole)
-                .join(ProjectRole)
-                .where(
-                    ParticipantRole.participant_id == participant.id,
-                    ProjectRole.code == role_code.strip().lower(),
-                    ProjectRoleVersion.status == "published",
-                )
-                .order_by(ProjectRoleVersion.version.desc())
+            assigned_roles = await _assigned_role_versions(
+                session, participant_id=participant.id, role_code=role_code,
             )
-            if role_version is None:
+            if not assigned_roles:
                 raise AssessmentError("Участнику не назначена опубликованная версия роли.")
+            role_version, role = assigned_roles[0]
+            if selection and role_version.version != selection.role_version:
+                raise AssessmentError("Роль изменилась. Откройте /assign_assessment заново.")
             binding = await session.scalar(
                 select(RoleProfileBinding)
                 .where(RoleProfileBinding.project_role_version_id == role_version.id)
@@ -427,9 +501,6 @@ class AssessmentService:
                         },
                     )
                 )
-            role = await session.get(ProjectRole, role_version.project_role_id)
-            if role is None:
-                raise AssessmentError("Проектная роль назначения не найдена.")
             return AssessmentAssignmentView(
                 assignment.id, project.code, role.code, role_version.version, spec.version,
                 assignment.status, spec.required_case_count, 0, spec.required_case_count,

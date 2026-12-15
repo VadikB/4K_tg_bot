@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 import app.bot as bot_module
+from app.application.assessments import AssessmentAssignmentView, AssessmentSelection
 from app.application.roles import RoleAssignmentResult, RoleView
 from app.bot import ParticipantWizard, assign_role, assign_role_choice, choice_keyboard
 
@@ -78,6 +79,85 @@ class FakeRoles:
     async def assign(self, identity, **kwargs):
         self.assigned.append(kwargs)
         return RoleAssignmentResult(42, "business_analyst", 1, True, True)
+
+
+async def test_assign_assessment_menu_uses_active_participant_and_pinned_versions(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(bot_module, "Message", FakeMessage)
+    calls = []
+
+    class Projects:
+        async def ensure_actor(self, identity):
+            return SimpleNamespace(id=11), True
+
+        async def list_projects(self, identity):
+            return [
+                SimpleNamespace(code="PRJ-1", name="Проект", created_by_user_id=11),
+                SimpleNamespace(code="PRJ-2", name="Другой проект", created_by_user_id=12),
+            ]
+
+    class Participants:
+        async def list_participants(self, identity, *, project_code):
+            assert project_code == "PRJ-1"
+            return [
+                SimpleNamespace(id=42, display_name="Активный участник", status="active"),
+                SimpleNamespace(id=43, display_name="По приглашению", status="invited"),
+            ]
+
+    class Assessments:
+        async def list_assignment_choices(self, identity, *, project_code, participant_id):
+            assert (project_code, participant_id) == ("PRJ-1", 42)
+            return 3, [RoleView("business_analyst", "Бизнес-аналитик", 2, "published", "a" * 64)]
+
+        async def assign(self, identity, **kwargs):
+            calls.append(kwargs)
+            return AssessmentAssignmentView(
+                7, "PRJ-1", "business_analyst", 2, 3, "assigned", 4, 0, 4, False, False,
+            )
+
+    message = FakeMessage()
+    state = FakeState()
+    projects, participants, assessments = Projects(), Participants(), Assessments()
+    await bot_module.assign_assessment(
+        message, SimpleNamespace(args=None), assessments, state, projects,
+    )
+    token = state.data["token"]
+    stale = FakeCallback(message, "as:old:project:0")
+    await bot_module.assign_assessment_choice(stale, state, projects, participants, assessments)
+    assert "устарел" in stale.alerts[0]
+    assert calls == []
+
+    def button_texts():
+        return [row[0].text for row in message.answers[-1][1].inline_keyboard]
+
+    assert button_texts() == ["PRJ-1 — Проект"]
+    for stage, expected in (
+        ("project", ["ID 42 — Активный участник"]),
+        ("participant", ["Бизнес-аналитик (v2)"]),
+        ("role", None),
+    ):
+        callback = FakeCallback(message, f"as:{token}:{stage}:0")
+        await bot_module.assign_assessment_choice(
+            callback, state, projects, participants, assessments,
+        )
+        assert callback.alerts == [None]
+        if expected is not None:
+            assert button_texts() == expected
+
+    assert state.current is None
+    assert calls == [{
+        "project_code": "PRJ-1", "participant_id": 42, "role_code": "business_analyst",
+        "selection": AssessmentSelection(spec_version=3, role_version=2),
+    }]
+    assert "/publish_context 7" in message.answers[-1][0]
+
+    await bot_module.assign_assessment(
+        message, SimpleNamespace(args="PRJ-1 42 business_analyst"), assessments, state, projects,
+    )
+    assert calls[-1] == {
+        "project_code": "PRJ-1", "participant_id": 42, "role_code": "business_analyst",
+    }
 
 
 async def test_assign_role_selects_project_participant_and_role(monkeypatch) -> None:

@@ -65,7 +65,8 @@ python -m app.main
 /new_spec     создать draft спецификации оценки
 /publish_spec PROJECT  опубликовать локальный snapshot
 /specs PROJECT  версии спецификации
-/assign_assessment PROJECT PARTICIPANT_ID ROLE  назначить оценку
+/assign_assessment  выбрать проект, активного участника и роль для оценки
+/assign_assessment PROJECT PARTICIPANT_ID ROLE  назначить оценку по аргументам
 /publish_context ASSIGNMENT_ID  опубликовать неизменяемый контекст назначения
 /prepare_cycle ASSIGNMENT_ID  зарегистрировать контекст в 4К и проверить admission
 /admission_programs ASSIGNMENT_ID  показать совместимые опубликованные программы

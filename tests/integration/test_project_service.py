@@ -12,7 +12,12 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from app.application.assessments import AssessmentError, AssessmentService, AssessmentSpecDraft
+from app.application.assessments import (
+    AssessmentError,
+    AssessmentSelection,
+    AssessmentService,
+    AssessmentSpecDraft,
+)
 from app.application.participants import (
     InvitationError,
     ParticipantIdentityNotReadyError,
@@ -765,6 +770,10 @@ async def test_catalog_role_can_be_assigned_before_4k_mapping_but_not_assessed(
         admin, project_code="TBA-2026-G01", draft=sample_spec()
     )
     await assessments.publish_spec(admin, project_code="TBA-2026-G01")
+    _, choices = await assessments.list_assignment_choices(
+        admin, project_code="TBA-2026-G01", participant_id=invitation.participant_id,
+    )
+    assert choices == []
     with pytest.raises(AssessmentError, match="ожидает сопоставления"):
         await assessments.assign(
             admin,
@@ -1057,11 +1066,23 @@ async def test_published_spec_assigns_exact_role_and_exposes_progress(
     assert created.runtime_admission == "pending_agent4k_verification"
     published = await assessments.publish_spec(admin, project_code="TBA-2026-G01")
     assert published.status == "published"
+    spec_version, roles = await assessments.list_assignment_choices(
+        admin, project_code="TBA-2026-G01", participant_id=participant_id,
+    )
+    assert spec_version == published.version
+    assert [role.code for role in roles] == ["business_analyst"]
+    with pytest.raises(AssessmentError, match="Спецификация изменилась"):
+        await assessments.assign(
+            admin, project_code="TBA-2026-G01", participant_id=participant_id,
+            role_code=roles[0].code,
+            selection=AssessmentSelection(spec_version + 1, roles[0].version),
+        )
     assignment = await assessments.assign(
         admin,
         project_code="TBA-2026-G01",
         participant_id=participant_id,
         role_code="business_analyst",
+        selection=AssessmentSelection(spec_version, roles[0].version),
     )
     assert assignment.status == "assigned"
     assert assignment.runtime_connected is False
