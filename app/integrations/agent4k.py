@@ -147,7 +147,10 @@ def _parse_channel_state(payload: dict[str, object]) -> EducationalChannelState:
 
 
 class Agent4KPort(Protocol):
-    async def resolve_subject(self, *, external_subject_ref: str, organization_ref: str) -> str: ...
+    async def resolve_subject(
+        self, *, external_subject_ref: str, organization_ref: str,
+        project_ref: str | None = None, project_code: str | None = None,
+    ) -> str: ...
 
     async def list_published_assessment_configurations(
         self,
@@ -191,7 +194,10 @@ class Agent4KPort(Protocol):
 
 
 class DisabledAgent4KAdapter:
-    async def resolve_subject(self, *, external_subject_ref: str, organization_ref: str) -> str:
+    async def resolve_subject(
+        self, *, external_subject_ref: str, organization_ref: str,
+        project_ref: str | None = None, project_code: str | None = None,
+    ) -> str:
         raise Agent4KUnavailableError("Agent4K integration is disabled")
 
     async def list_published_assessment_configurations(
@@ -266,15 +272,21 @@ class HttpAgent4KAdapter:
             transport=transport,
         )
 
-    async def resolve_subject(self, *, external_subject_ref: str, organization_ref: str) -> str:
+    async def resolve_subject(
+        self, *, external_subject_ref: str, organization_ref: str,
+        project_ref: str | None = None, project_code: str | None = None,
+    ) -> str:
+        payload = {
+            "source_system": "telegram_student_bot",
+            "external_subject_ref": external_subject_ref,
+            "organization_ref": organization_ref,
+        }
+        if project_ref is not None and project_code is not None:
+            payload.update(project_ref=project_ref, project_code=project_code)
         try:
             response = await self._client.post(
                 "/integration/v1/subjects/resolve",
-                json={
-                    "source_system": "telegram_student_bot",
-                    "external_subject_ref": external_subject_ref,
-                    "organization_ref": organization_ref,
-                },
+                json=payload,
             )
             response.raise_for_status()
             returned = str(response.json()["external_subject_ref"])

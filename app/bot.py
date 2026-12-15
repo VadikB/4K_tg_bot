@@ -37,6 +37,7 @@ from app.application.projects import (
     TelegramIdentity,
 )
 from app.application.roles import RoleError, RoleService, RoleView
+from app.config import SingleParticipantAssessmentPilot
 from app.integrations.agent4k import (
     Agent4KPort,
     Agent4KUnavailableError,
@@ -435,16 +436,76 @@ async def project_dates(
 
 
 @router.message(Command("projects", "my_projects"))
-async def projects(message: Message, project_service: ProjectService) -> None:
-    await project_service.ensure_actor(identity_from_message(message))
-    items = await project_service.list_projects(identity_from_message(message))
+async def projects(
+    message: Message, project_service: ProjectService,
+    single_participant_assessment_pilot: SingleParticipantAssessmentPilot | None = None,
+) -> None:
+    identity = identity_from_message(message)
+    actor, is_admin = await project_service.ensure_actor(identity)
+    items = await project_service.list_projects(identity)
     if not items:
         await message.answer("Доступных проектов пока нет.")
         return
-    cards = [
-        f"{item.code} — {item.name}\nКурс: {item.course}\nСтатус: {item.status}" for item in items
-    ]
-    await message.answer("\n\n".join(cards))
+    cards = []
+    for item in items:
+        card = f"{item.code} — {item.name}\nКурс: {item.course}\nСтатус: {item.status}"
+        if (
+            single_participant_assessment_pilot is not None
+            and item.code == single_participant_assessment_pilot.project_code
+            and is_admin and item.created_by_user_id == actor.id
+            and message.chat.type == "private"
+        ):
+            markup = InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(
+                    text="Назначить оценку 4К", callback_data=f"assessment_pilot:{item.code}"
+                )
+            ]])
+            await message.answer(card, reply_markup=markup)
+        else:
+            cards.append(card)
+    if cards:
+        await message.answer("\n\n".join(cards))
+
+
+@router.callback_query(F.data.startswith("assessment_pilot:"))
+async def assign_pilot_assessment(
+    callback: CallbackQuery,
+    assessment_service: AssessmentService,
+    participant_service: ParticipantService,
+    agent4k_adapter: Agent4KPort,
+    single_participant_assessment_pilot: SingleParticipantAssessmentPilot | None = None,
+) -> None:
+    pilot = single_participant_assessment_pilot
+    if (
+        pilot is None or callback.data != f"assessment_pilot:{pilot.project_code}"
+        or not isinstance(callback.message, Message) or callback.message.chat.type != "private"
+    ):
+        await callback.answer("Пилотное назначение недоступно.", show_alert=True)
+        return
+    await callback.answer()
+    actor = callback.from_user
+    identity = TelegramIdentity(actor.id, actor.full_name, actor.username)
+    try:
+        result = await assessment_service.start_single_participant_pilot(
+            identity, pilot=pilot, participants=participant_service, adapter=agent4k_adapter,
+        )
+    except Agent4KUnavailableError:
+        await callback.message.answer("4К временно недоступен. Повторите назначение позже.")
+        return
+    except (AssessmentError, AccessDeniedError, ParticipantIdentityNotReadyError) as exc:
+        await callback.message.answer(str(exc))
+        return
+    if result.status == "prepared":
+        answer = "Кейс подготовлен. Студент может открыть /get_case."
+    elif result.status == "preparing":
+        answer = "Назначение создано. 4К готовит первый кейс."
+    elif set(result.reasons) == {"PERSONALIZED_PROFILE_NOT_CONFIRMED"}:
+        answer = "Назначение создано. Студент может открыть /get_case и подтвердить профиль."
+    else:
+        answer = "Назначение создано. Оператору нужно проверить подготовку в 4К."
+        if result.reasons:
+            answer += "\n" + ", ".join(result.reasons)
+    await callback.message.answer(answer)
 
 
 @router.message(Command("add_participant"))
@@ -1710,6 +1771,7 @@ def build_dispatcher(
     assessment_service: AssessmentService,
     agent4k_adapter: Agent4KPort,
     default_project_timezone: str,
+    single_participant_assessment_pilot: SingleParticipantAssessmentPilot | None = None,
 ) -> Dispatcher:
     dispatcher = Dispatcher(
         project_service=project_service,
@@ -1718,6 +1780,7 @@ def build_dispatcher(
         assessment_service=assessment_service,
         agent4k_adapter=agent4k_adapter,
         default_project_timezone=default_project_timezone,
+        single_participant_assessment_pilot=single_participant_assessment_pilot,
     )
     dispatcher.include_router(router)
     return dispatcher

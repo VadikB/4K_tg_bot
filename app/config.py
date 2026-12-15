@@ -1,7 +1,7 @@
 from enum import StrEnum
 from urllib.parse import urlsplit
 
-from pydantic import field_validator
+from pydantic import BaseModel, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -9,6 +9,16 @@ class IntegrationMode(StrEnum):
     DISABLED = "disabled"
     MOCK = "mock"
     HTTP = "http"
+
+
+class SingleParticipantAssessmentPilot(BaseModel):
+    project_code: str = Field(pattern=r"^[A-Z0-9][A-Z0-9_-]{2,46}$")
+    organization_id: int = Field(gt=0)
+    spec_checksum: str = Field(pattern=r"^[a-f0-9]{64}$")
+    project_role_code: str = Field(min_length=1)
+    role_profile_version_id: int = Field(gt=0)
+    program_code: str = Field(min_length=1)
+    program_version: str = Field(min_length=1)
 
 
 class Settings(BaseSettings):
@@ -22,6 +32,7 @@ class Settings(BaseSettings):
     agent4k_api_token: str = ""
     agent4k_organization_ref: str = ""
     agent4k_integration_mode: IntegrationMode = IntegrationMode.DISABLED
+    single_participant_assessment_pilot: SingleParticipantAssessmentPilot | None = None
     bootstrap_admin_telegram_ids: tuple[int, ...] = ()
     superadmin_telegram_ids: tuple[int, ...] = ()
     default_project_timezone: str = "Europe/Moscow"
@@ -37,6 +48,11 @@ class Settings(BaseSettings):
     def validate_runtime(self) -> None:
         if not self.telegram_bot_token:
             raise ValueError("TELEGRAM_BOT_TOKEN is required to start the bot")
+        if (
+            self.single_participant_assessment_pilot
+            and self.agent4k_integration_mode is not IntegrationMode.HTTP
+        ):
+            raise ValueError("Single-participant assessment pilot requires HTTP integration")
         if self.agent4k_integration_mode is IntegrationMode.HTTP:
             if not self.agent4k_api_url or not self.agent4k_api_token:
                 raise ValueError("HTTP integration requires AGENT4K_API_URL and AGENT4K_API_TOKEN")

@@ -26,6 +26,7 @@ from app.application.projects import (
     TelegramIdentity,
 )
 from app.application.roles import RoleDraft, RoleError, RoleService
+from app.config import SingleParticipantAssessmentPilot
 from app.db import session_factory
 from app.integrations.agent4k import (
     Agent4KChannelActionError,
@@ -1470,6 +1471,89 @@ async def test_publishes_immutable_context_without_contact_identity(
             stored = await session.scalar(select(ProjectAssessmentContextSnapshot))
             assert stored is not None
             stored.snapshot_json = {"changed": True}
+
+
+async def test_single_participant_pilot_resumes_same_assignment(database_url: str) -> None:
+    assessments, admin, student, _ = await assessment_fixture(database_url)
+    factory = session_factory(database_url)
+    participants = ParticipantService(factory, invitation_ttl_hours=168)
+    await assessments.create_spec_draft(
+        admin, project_code="TBA-2026-G01", draft=sample_spec(),
+    )
+    spec = await assessments.publish_spec(admin, project_code="TBA-2026-G01")
+
+    class PilotAdapter(PublishedRoleAdapter):
+        organization_id = 31
+        program_published = False
+        connected = False
+        link_calls = 0
+
+        async def resolve_subject(
+            self, *, external_subject_ref, organization_ref, project_ref, project_code,
+        ):
+            assert organization_ref == "organization:31"
+            assert project_ref == "project:1" and project_code == "TBA-2026-G01"
+            self.link_calls += 1
+            return external_subject_ref
+
+        async def prepare_educational_context(self, *, snapshot, checksum):
+            response = await super().prepare_educational_context(
+                snapshot=snapshot, checksum=checksum,
+            )
+            return replace(
+                response, organization_id=self.organization_id,
+                reasons=("PERSONALIZED_PROFILE_NOT_CONFIRMED",) if self.connected
+                else response.reasons,
+            )
+
+        async def list_educational_programs(self, *, assignment_ref):
+            options = [EducationalProgramOption(7, "other", "2.3", "Другая программа", "a" * 64)]
+            if self.program_published:
+                options.append(EducationalProgramOption(
+                    55, "student-4k", "2.3", "Пилотная программа", "b" * 64,
+                ))
+            return tuple(options)
+
+        async def connect_educational_program(self, **kwargs):
+            assert kwargs["program_definition_id"] == 55
+            self.connected = True
+            return await super().connect_educational_program(**kwargs)
+
+    adapter = PilotAdapter()
+    pilot = SingleParticipantAssessmentPilot(
+        project_code="TBA-2026-G01", organization_id=31, spec_checksum=spec.checksum,
+        project_role_code="business_analyst", role_profile_version_id=17,
+        program_code="student-4k", program_version="2.3",
+    )
+    with pytest.raises(AccessDeniedError):
+        await assessments.start_single_participant_pilot(
+            student, pilot=pilot, participants=participants, adapter=adapter,
+        )
+    with pytest.raises(AssessmentError, match="проверить допуск программы"):
+        await assessments.start_single_participant_pilot(
+            admin, pilot=pilot, participants=participants, adapter=adapter,
+        )
+    assert adapter.link_calls == 1 and not adapter.connected
+    assignments = await assessments.my_channel_assignments(student)
+    assert len(assignments) == 1
+
+    adapter.program_published = True
+    adapter.organization_id = 44
+    with pytest.raises(AssessmentError, match="другую организацию"):
+        await assessments.start_single_participant_pilot(
+            admin, pilot=pilot, participants=participants, adapter=adapter,
+        )
+    assert not adapter.connected
+
+    adapter.organization_id = 31
+    for _ in range(2):
+        result = await assessments.start_single_participant_pilot(
+            admin, pilot=pilot, participants=participants, adapter=adapter,
+        )
+        assert result.assignment_id == assignments[0].assignment_id
+        assert result.reasons == ("PERSONALIZED_PROFILE_NOT_CONFIRMED",)
+    assert adapter.link_calls == 1 and adapter.connected
+    assert await assessments.my_channel_assignments(student) == assignments
 
 
 async def test_assessment_rejects_role_not_assigned_to_participant(database_url: str) -> None:

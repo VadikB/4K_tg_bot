@@ -48,6 +48,7 @@ async def run() -> None:
             assessment_service,
             agent4k_adapter,
             settings.default_project_timezone,
+            settings.single_participant_assessment_pilot,
         ).start_polling(bot)
     finally:
         if isinstance(agent4k_adapter, HttpAgent4KAdapter):
