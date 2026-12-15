@@ -331,11 +331,19 @@ class RoleService:
         project_code: str,
         role_code: str,
         agent4k_role_profile_version_id: int,
-        agent4k_role_profile_checksum: str,
+        agent4k_role_profile_checksum: str | None,
         adapter: Agent4KPort,
+        replace_existing: bool = True,
     ) -> RoleProfileBindingView:
-        checksum = agent4k_role_profile_checksum.strip().lower()
-        if agent4k_role_profile_version_id <= 0 or not re.fullmatch(r"[0-9a-f]{64}", checksum):
+        checksum = (
+            agent4k_role_profile_checksum.strip().lower()
+            if agent4k_role_profile_checksum is not None else None
+        )
+        if (
+            agent4k_role_profile_version_id <= 0
+            or (checksum is None and replace_existing)
+            or (checksum is not None and not re.fullmatch(r"[0-9a-f]{64}", checksum))
+        ):
             raise RoleError("Укажите положительный ID и SHA-256 опубликованной роли 4К.")
         catalog = load_role_catalog()
         catalog_role = catalog.find(role_code)
@@ -389,7 +397,8 @@ class RoleService:
         )
         if (
             published_ref.id != agent4k_role_profile_version_id
-            or published_ref.checksum != checksum
+            or not re.fullmatch(r"[0-9a-f]{64}", published_ref.checksum)
+            or (checksum is not None and published_ref.checksum != checksum)
         ):
             raise RoleError("ID или checksum опубликованной роли 4К не совпадает.")
 
@@ -429,6 +438,8 @@ class RoleService:
                     latest.agent4k_role_profile_version_id,
                     latest.agent4k_role_profile_checksum,
                 )
+            if latest is not None and not replace_existing:
+                raise RoleError("Роль уже сопоставлена с другим профилем 4К.")
             binding = RoleProfileBinding(
                 project_role_version_id=version.id,
                 version=(latest.version + 1 if latest else 1),

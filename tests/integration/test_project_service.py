@@ -874,6 +874,16 @@ async def test_catalog_binding_is_verified_versioned_and_pinned_to_assessment(
         assert assignment.project_role_version_id == original.id
         assert assignment.role_profile_binding_id is not None
 
+    with pytest.raises(RoleError, match="уже сопоставлена с другим профилем"):
+        await roles.publish_role_profile_binding(
+            admin,
+            project_code="TBA-2026-G01",
+            role_code="business_analyst",
+            agent4k_role_profile_version_id=18,
+            agent4k_role_profile_checksum=None,
+            adapter=PublishedRoleAdapter(),
+            replace_existing=False,
+        )
     second = await roles.publish_role_profile_binding(
         admin,
         project_code="TBA-2026-G01",
@@ -996,7 +1006,7 @@ async def test_published_role_content_is_immutable(database_url: str) -> None:
             version.agent4k_role_profile_version_id = 99
 
 
-async def assessment_fixture(database_url: str) -> tuple[
+async def assessment_fixture(database_url: str, *, legacy_role: bool = True) -> tuple[
     AssessmentService, TelegramIdentity, TelegramIdentity, int
 ]:
     factory = session_factory(database_url)
@@ -1015,17 +1025,18 @@ async def assessment_fixture(database_url: str) -> tuple[
         participant_email="student@example.edu",
     )
     await participants.accept_invitation(student, token=invitation.token)
-    await roles.create_draft(
-        admin,
-        project_code="TBA-2026-G01",
-        draft=sample_role("business_analyst", "Бизнес-аналитик"),
-    )
-    await roles.publish(
-        admin,
-        project_code="TBA-2026-G01",
-        role_code="business_analyst",
-        adapter=PublishedRoleAdapter(),
-    )
+    if legacy_role:
+        await roles.create_draft(
+            admin,
+            project_code="TBA-2026-G01",
+            draft=sample_role("business_analyst", "Бизнес-аналитик"),
+        )
+        await roles.publish(
+            admin,
+            project_code="TBA-2026-G01",
+            role_code="business_analyst",
+            adapter=PublishedRoleAdapter(),
+        )
     await roles.assign(
         admin,
         project_code="TBA-2026-G01",
@@ -1473,10 +1484,11 @@ async def test_publishes_immutable_context_without_contact_identity(
             stored.snapshot_json = {"changed": True}
 
 
-async def test_single_participant_pilot_resumes_same_assignment(database_url: str) -> None:
-    assessments, admin, student, _ = await assessment_fixture(database_url)
+async def test_pilot_binds_role_and_resumes_assignment(database_url: str) -> None:
+    assessments, admin, student, _ = await assessment_fixture(database_url, legacy_role=False)
     factory = session_factory(database_url)
     participants = ParticipantService(factory, invitation_ttl_hours=168)
+    roles = RoleService(factory)
     await assessments.create_spec_draft(
         admin, project_code="TBA-2026-G01", draft=sample_spec(),
     )
@@ -1487,6 +1499,11 @@ async def test_single_participant_pilot_resumes_same_assignment(database_url: st
         program_published = False
         connected = False
         link_calls = 0
+        role_calls = 0
+
+        async def get_published_role_profile(self, *, version_id: int):
+            self.role_calls += 1
+            return await super().get_published_role_profile(version_id=version_id)
 
         async def resolve_subject(
             self, *, external_subject_ref, organization_ref, project_ref, project_code,
@@ -1527,11 +1544,12 @@ async def test_single_participant_pilot_resumes_same_assignment(database_url: st
     )
     with pytest.raises(AccessDeniedError):
         await assessments.start_single_participant_pilot(
-            student, pilot=pilot, participants=participants, adapter=adapter,
+            student, pilot=pilot, participants=participants, roles=roles, adapter=adapter,
         )
+    assert adapter.role_calls == 0
     with pytest.raises(AssessmentError, match="проверить допуск программы"):
         await assessments.start_single_participant_pilot(
-            admin, pilot=pilot, participants=participants, adapter=adapter,
+            admin, pilot=pilot, participants=participants, roles=roles, adapter=adapter,
         )
     assert adapter.link_calls == 1 and not adapter.connected
     assignments = await assessments.my_channel_assignments(student)
@@ -1541,19 +1559,24 @@ async def test_single_participant_pilot_resumes_same_assignment(database_url: st
     adapter.organization_id = 44
     with pytest.raises(AssessmentError, match="другую организацию"):
         await assessments.start_single_participant_pilot(
-            admin, pilot=pilot, participants=participants, adapter=adapter,
+            admin, pilot=pilot, participants=participants, roles=roles, adapter=adapter,
         )
     assert not adapter.connected
 
     adapter.organization_id = 31
     for _ in range(2):
         result = await assessments.start_single_participant_pilot(
-            admin, pilot=pilot, participants=participants, adapter=adapter,
+            admin, pilot=pilot, participants=participants, roles=roles, adapter=adapter,
         )
         assert result.assignment_id == assignments[0].assignment_id
         assert result.reasons == ("PERSONALIZED_PROFILE_NOT_CONFIRMED",)
     assert adapter.link_calls == 1 and adapter.connected
+    assert adapter.role_calls == 1
     assert await assessments.my_channel_assignments(student) == assignments
+    async with factory() as session:
+        binding = (await session.scalars(select(RoleProfileBinding))).one()
+        assert binding.agent4k_role_profile_version_id == 17
+        assert binding.agent4k_role_profile_checksum == "a" * 64
 
 
 async def test_assessment_rejects_role_not_assigned_to_participant(database_url: str) -> None:

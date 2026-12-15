@@ -14,7 +14,7 @@ from app.application.projects import (
     TelegramIdentity,
     normalize_project_code,
 )
-from app.application.roles import definition_checksum
+from app.application.roles import RoleService, definition_checksum
 from app.config import SingleParticipantAssessmentPilot
 from app.integrations.agent4k import (
     Agent4KChannelActionError,
@@ -49,6 +49,10 @@ CHANNEL_SEND_LEASE = timedelta(minutes=5)
 
 
 class AssessmentError(RuntimeError):
+    pass
+
+
+class PilotRoleBindingMissing(AssessmentError):
     pass
 
 
@@ -380,6 +384,8 @@ class AssessmentService:
                 role_version.agent4k_role_profile_version_id is None
                 or role_version.agent4k_role_profile_checksum is None
             ):
+                if pilot and role_version.agent4k_role_profile_version_id is None:
+                    raise PilotRoleBindingMissing("Для учебной роли пока нет сопоставления с 4К.")
                 raise AssessmentError(
                     "Оценка для этой роли ожидает сопоставления с опубликованной ролью 4К."
                 )
@@ -442,6 +448,7 @@ class AssessmentService:
         *,
         pilot: SingleParticipantAssessmentPilot,
         participants: ParticipantService,
+        roles: RoleService,
         adapter: Agent4KPort,
     ) -> AssessmentContextPreparationView:
         async with self._session_factory() as session:
@@ -462,10 +469,21 @@ class AssessmentService:
         if len(active_ids) != 1:
             raise AssessmentError("Для пилота нужен один активный участник.")
         participant_id = active_ids[0]
-        assignment = await self.assign(
-            identity, project_code=pilot.project_code, participant_id=participant_id,
-            role_code=pilot.project_role_code, pilot=pilot,
-        )
+        try:
+            assignment = await self.assign(
+                identity, project_code=pilot.project_code, participant_id=participant_id,
+                role_code=pilot.project_role_code, pilot=pilot,
+            )
+        except PilotRoleBindingMissing:
+            await roles.publish_role_profile_binding(
+                identity, project_code=pilot.project_code, role_code=pilot.project_role_code,
+                agent4k_role_profile_version_id=pilot.role_profile_version_id,
+                agent4k_role_profile_checksum=None, adapter=adapter, replace_existing=False,
+            )
+            assignment = await self.assign(
+                identity, project_code=pilot.project_code, participant_id=participant_id,
+                role_code=pilot.project_role_code, pilot=pilot,
+            )
         await participants.link_assessment_subject(
             identity, project_code=pilot.project_code, participant_id=participant_id,
             organization_ref=f"organization:{pilot.organization_id}", adapter=adapter,
