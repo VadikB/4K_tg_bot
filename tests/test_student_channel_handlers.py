@@ -88,6 +88,50 @@ class FakeMessage:
         self.markup = kwargs.get("reply_markup")
 
 
+async def test_get_case_dispatches_the_4k_start_command_and_renders_the_case(monkeypatch) -> None:
+    import app.bot as bot_module
+
+    monkeypatch.setattr(bot_module, "Message", FakeMessage)
+    state = replace(channel_state(), next_action=ChannelNextAction(
+        action_id="assessment-start", action_type="assessment_command",
+        participant_payload={"state": "ready", "current_situation": None},
+        trace=None, input={"kind": "assessment_command", "commands": ["start", "finish"]},
+    ))
+    opened = replace(state, revision=4, next_action=ChannelNextAction(
+        action_id="opened", action_type="assessment_command",
+        participant_payload={"state": "active", "current_situation": {
+            "scene": "Ситуация", "assignment": "Задача участника",
+            "materials": {"private-key": "Вводные данные"}, "case_id": "technical-id",
+        }},
+        trace=None, input={"kind": "assessment_command", "commands": ["turn", "submit"]},
+    ))
+
+    class Service:
+        async def read_my_channel_state(self, *args, **kwargs):
+            return state
+
+        async def apply_my_channel_action(self, *args, **kwargs):
+            assert kwargs["action_input"] == {"command": "start"}
+            assert kwargs["expected_revision"] == state.revision
+            return opened
+
+    message = FakeMessage("/get_case 7")
+    await bot_module._send_channel_state(message, state, 7)
+    [[button]] = message.markup.inline_keyboard
+    assert button.text == "Открыть первый кейс"
+
+    class Callback:
+        async def answer(self):
+            pass
+
+    callback = Callback()
+    callback.message = message
+    callback.from_user = message.from_user
+    callback.data = button.callback_data
+    await bot_module.confirm_channel_action(callback, Service(), SimpleNamespace())
+    assert message.answers[-1] == "Ситуация\n\nЗадача участника\n\nВводные данные"
+
+
 class FakeChannelService:
     def __init__(self) -> None:
         self.bindings: list[dict[str, object]] = []
