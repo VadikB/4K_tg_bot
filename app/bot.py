@@ -1725,8 +1725,23 @@ def _channel_state_text(state: EducationalChannelState, assignment_id: int) -> s
                 "Подготовка временно недоступна. Сообщите преподавателю; ответы сохранены."
             ),
             "cycle_completed": "Прохождение оценки завершено.",
+            "historical": "Назначение в архиве.",
         }.get(state.state, "Сейчас действий не требуется. Повторите /progress позже.")
     payload = next_action.participant_payload
+    if next_action.action_type == "assessment_command" and payload is not None:
+        situation = payload.get("current_situation")
+        if isinstance(situation, dict) and isinstance(situation.get("scene"), str):
+            lines = [situation["scene"]]
+            task = situation.get("assignment")
+            if isinstance(task, str):
+                lines.append(task)
+            materials = situation.get("materials")
+            if isinstance(materials, dict):
+                lines.extend(value for value in materials.values() if isinstance(value, str))
+            return "\n\n".join(lines)
+        if payload.get("state") in {"waiting", "preparing"} and not _assessment_case_buttons(state):
+            return "4К готовит кейс. Повторите /get_case чуть позже."
+        return "Выберите следующий шаг оценки."
     labels = {
         "acquaintance_consent": "Перед началом оценки ознакомьтесь с условиями:",
         "acquaintance_answer": "Знакомство перед оценкой:",
@@ -1786,6 +1801,26 @@ def channel_action_token(state: EducationalChannelState) -> str:
     ).hexdigest()[:24]
 
 
+def _assessment_case_buttons(state: EducationalChannelState) -> dict[str, str]:
+    action = state.next_action
+    if action is None or action.input.get("kind") != "assessment_command":
+        return {}
+    commands = action.input.get("commands")
+    if not isinstance(commands, list):
+        return {}
+    payload = action.participant_payload or {}
+    pending = payload.get("pending_action")
+    if isinstance(pending, dict) and pending.get("state") == "pending":
+        return {}
+    labels = {
+        "prepare": "Подготовить первый кейс",
+        "start": "Открыть первый кейс",
+        "next": "Открыть следующий кейс",
+        "retry": "Повторить подготовку",
+    }
+    return {code: label for code, label in labels.items() if code in commands}
+
+
 async def _send_channel_state(
     message: Message, state: EducationalChannelState, assignment_id: int
 ) -> None:
@@ -1803,6 +1838,13 @@ async def _send_channel_state(
             InlineKeyboardButton(text=label,
                 callback_data=f"ch:{assignment_id}:{channel_action_token(state)}")
         ]])
+    buttons = _assessment_case_buttons(state)
+    if buttons:
+        token = channel_action_token(state)
+        markup = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=label, callback_data=f"ch:{assignment_id}:{token}:{code}")]
+            for code, label in buttons.items()
+        ])
     chunks = list(range(0, len(content), TELEGRAM_TEXT_CHUNK_SIZE))
     for start in chunks:
         await message.answer(content[start : start + TELEGRAM_TEXT_CHUNK_SIZE],
@@ -1818,7 +1860,7 @@ async def confirm_channel_action(
         await callback.answer("Откройте личный чат с ботом.", show_alert=True)
         return
     parts = (callback.data or "").split(":")
-    if len(parts) != 3 or not parts[1].isascii() or not parts[1].isdecimal():
+    if len(parts) not in {3, 4} or not parts[1].isascii() or not parts[1].isdecimal():
         await callback.answer("Кнопка недействительна.", show_alert=True)
         return
     identity = TelegramIdentity(callback.from_user.id, callback.from_user.full_name,
@@ -1828,14 +1870,22 @@ async def confirm_channel_action(
         current = await assessment_service.read_my_channel_state(
             identity, assignment_id=assignment_id, adapter=agent4k_adapter)
         action = current.next_action
-        if (action is None or action.input.get("kind") != "confirm"
-                or channel_action_token(current) != parts[2]):
+        if action is None or channel_action_token(current) != parts[2]:
             await callback.answer("Шаг уже изменился. Обновите /get_case.", show_alert=True)
             return
+        action_input: dict[str, object]
+        if len(parts) == 3 and action.input.get("kind") == "confirm":
+            action_input = {"kind": "confirm"}
+        elif len(parts) == 4 and parts[3] in _assessment_case_buttons(current):
+            action_input = {"command": parts[3]}
+        else:
+            await callback.answer("Шаг уже изменился. Обновите /get_case.", show_alert=True)
+            return
+        action_key = ":".join(parts[2:])
         result = await assessment_service.apply_my_channel_action(
             identity, assignment_id=assignment_id, action_id=action.action_id,
-            expected_revision=current.revision, action_input={"kind": "confirm"},
-            idempotency_key=f"tg-confirm:{assignment_id}:{parts[2]}", adapter=agent4k_adapter)
+            expected_revision=current.revision, action_input=action_input,
+            idempotency_key=f"tg-confirm:{assignment_id}:{action_key}", adapter=agent4k_adapter)
         await _bind_next_text_action(identity, assignment_id=assignment_id, state=result,
                                     assessment_service=assessment_service)
     except (AssessmentError, AccessDeniedError) as exc:
