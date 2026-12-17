@@ -1152,6 +1152,22 @@ class AssessmentService:
             )
             if user is None or not user.is_active:
                 raise AccessDeniedError("Пользователь не зарегистрирован.")
+            existing = await session.scalar(
+                select(StudentChannelInputBinding)
+                .where(StudentChannelInputBinding.idempotency_key == idempotency_key)
+                .with_for_update()
+            )
+            if existing is not None:
+                if (
+                    existing.user_id != user.id
+                    or existing.assessment_assignment_id != assignment_id
+                    or existing.assignment_ref != assignment_ref
+                    or existing.action_id != action_id
+                    or existing.expected_revision != expected_revision
+                ):
+                    raise AssessmentError("Ключ текущего действия не совпадает.")
+                if existing.status != "stale":
+                    return
             pending = await session.scalar(
                 select(StudentChannelInputBinding)
                 .where(
@@ -1175,6 +1191,10 @@ class AssessmentService:
                     raise AssessmentError("Предыдущий ответ ещё отправляется; повторите позже.")
                 pending.status = "stale"
                 await session.flush()
+            if existing is not None:
+                # Reopening an abandoned step preserves the key and any prior delivery attempt.
+                existing.status = "pending"
+                return
             session.add(StudentChannelInputBinding(
                 user_id=user.id,
                 assessment_assignment_id=assignment_id,
