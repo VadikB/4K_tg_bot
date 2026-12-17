@@ -13,6 +13,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.application.assessments import (
+    ASSESSMENT_TURN_KEY_PREFIX,
     AssessmentError,
     AssessmentSelection,
     AssessmentService,
@@ -1322,7 +1323,7 @@ async def test_synthetic_semester_multi_project_role_assignment_readback(
         assignment_id=retry_assignment.assignment_id,
         action_id=f"text-action:{retry_assignment.assignment_ref}",
         expected_revision=9,
-        idempotency_key="synthetic-text-retry",
+        idempotency_key=ASSESSMENT_TURN_KEY_PREFIX + "synthetic-text-retry",
     )
     channel_adapter.fail_next_action = True
     with pytest.raises(AssessmentError, match="тот же ответ"):
@@ -1369,6 +1370,9 @@ async def test_synthetic_semester_multi_project_role_assignment_readback(
         adapter=channel_adapter,
     )
     assert retried is not None
+    expected_turn = {"command": "turn", "text": "Повторяемый ответ"}
+    assert channel_adapter.action_calls[-2]["action_input"] == expected_turn
+    assert channel_adapter.action_calls[-1]["action_input"] == expected_turn
     assert channel_adapter.action_calls[-2]["idempotency_key"] == (
         channel_adapter.action_calls[-1]["idempotency_key"]
     )
