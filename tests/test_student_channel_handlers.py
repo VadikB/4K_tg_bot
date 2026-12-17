@@ -68,9 +68,14 @@ def test_channel_renders_public_text_without_transport_metadata() -> None:
     assert "technical-id" not in text and "hidden" not in text
 
 
-def test_case_refresh_shows_new_dialogue_without_repeating_the_opening() -> None:
+def test_case_refresh_deduplicates_material_deliveries_but_keeps_character_turns() -> None:
     from app.bot import _channel_state_text
 
+    fragment = {"material_id": "summary", "event_id": "clarification", "text": "Новая сводка"}
+    deliveries = [
+        {"kind": "material", "recipients": ["participant", actor], "payload": fragment}
+        for actor in ("C1", "C2", "C3")
+    ]
     state = replace(channel_state(), next_action=ChannelNextAction(
         action_id="continue", action_type="assessment_command", trace=None,
         input={"kind": "assessment_command", "commands": ["turn"]},
@@ -80,14 +85,17 @@ def test_case_refresh_shows_new_dialogue_without_repeating_the_opening() -> None
             "history": [
                 {"kind": "turn", "author": "character", "text": "Первая реплика"},
                 {"kind": "turn", "author": "participant", "text": "Ответ участника"},
-                {"kind": "material", "payload": {"text": "Новая сводка"}},
-                {"kind": "turn", "author": "character", "text": "Уточняющий вопрос"},
+                *deliveries,
+                {"kind": "material", "payload": {**fragment, "text": "Дополнение к сводке"}},
+                {"kind": "turn", "author": "C1", "text": "Подтверждаю"},
+                {"kind": "turn", "author": "C2", "text": "Подтверждаю"},
             ],
         }},
     ))
 
     assert _channel_state_text(state, 7) == (
-        "Новая сводка\n\nУточняющий вопрос\n\nОтправьте ответ следующим сообщением."
+        "Новая сводка\n\nДополнение к сводке\n\nПодтверждаю\n\nПодтверждаю\n\n"
+        "Отправьте ответ следующим сообщением."
     )
 
 
