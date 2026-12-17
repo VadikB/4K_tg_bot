@@ -115,6 +115,10 @@ async def test_get_case_dispatches_the_4k_start_command_and_renders_the_case(mon
             assert kwargs["expected_revision"] == state.revision
             return opened
 
+        async def bind_my_channel_text_action(self, *args, **kwargs):
+            assert kwargs["idempotency_key"].startswith("tg-assessment-turn:")
+            assert kwargs["action_id"] == "opened"
+
     message = FakeMessage("/get_case 7")
     await bot_module._send_channel_state(message, state, 7)
     [[button]] = message.markup.inline_keyboard
@@ -129,7 +133,10 @@ async def test_get_case_dispatches_the_4k_start_command_and_renders_the_case(mon
     callback.from_user = message.from_user
     callback.data = button.callback_data
     await bot_module.confirm_channel_action(callback, Service(), SimpleNamespace())
-    assert message.answers[-1] == "Ситуация\n\nЗадача участника\n\nВводные данные"
+    assert message.answers[-1] == (
+        "Ситуация\n\nЗадача участника\n\nВводные данные\n\n"
+        "Отправьте ответ следующим сообщением."
+    )
 
 
 class FakeChannelService:

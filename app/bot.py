@@ -23,6 +23,7 @@ from aiogram.types import (
 from aiogram.utils.deep_linking import create_start_link
 
 from app.application.assessments import (
+    ASSESSMENT_TURN_KEY_PREFIX,
     AssessmentAssignmentView,
     AssessmentContextPreparationView,
     AssessmentError,
@@ -1731,6 +1732,9 @@ def _channel_state_text(state: EducationalChannelState, assignment_id: int) -> s
     if next_action.action_type == "assessment_command" and payload is not None:
         situation = payload.get("current_situation")
         if isinstance(situation, dict) and isinstance(situation.get("scene"), str):
+            pending = payload.get("pending_action")
+            if isinstance(pending, dict) and pending.get("state") == "pending":
+                return "Ответ принят. 4К готовит реплику. Чтобы обновить кейс, отправьте /get_case."
             lines = [situation["scene"]]
             task = situation.get("assignment")
             if isinstance(task, str):
@@ -1738,6 +1742,18 @@ def _channel_state_text(state: EducationalChannelState, assignment_id: int) -> s
             materials = situation.get("materials")
             if isinstance(materials, dict):
                 lines.extend(value for value in materials.values() if isinstance(value, str))
+            history = situation.get("history")
+            if isinstance(history, list):
+                for entry in reversed(history):
+                    if not isinstance(entry, dict) or entry.get("kind") != "turn":
+                        continue
+                    if entry.get("author") == "participant":
+                        break
+                    if isinstance(entry.get("text"), str) and entry["text"]:
+                        lines.append(entry["text"])
+                        break
+            if _accepts_assessment_turn(state):
+                lines.append("Отправьте ответ следующим сообщением.")
             return "\n\n".join(lines)
         if payload.get("state") in {"waiting", "preparing"} and not _assessment_case_buttons(state):
             return "4К готовит кейс. Повторите /get_case чуть позже."
@@ -1819,6 +1835,14 @@ def _assessment_case_buttons(state: EducationalChannelState) -> dict[str, str]:
         "retry": "Повторить подготовку",
     }
     return {code: label for code, label in labels.items() if code in commands}
+
+
+def _accepts_assessment_turn(state: EducationalChannelState) -> bool:
+    action = state.next_action
+    if action is None or action.input.get("kind") != "assessment_command":
+        return False
+    commands = action.input.get("commands")
+    return isinstance(commands, list) and "turn" in commands
 
 
 async def _send_channel_state(
@@ -1904,8 +1928,12 @@ async def _bind_next_text_action(
     assessment_service: AssessmentService,
 ) -> None:
     action = getattr(state, "next_action", None)
-    if action is None or action.input.get("kind") != "text":
+    if action is None:
         return
+    assessment_turn = _accepts_assessment_turn(state)
+    if action.input.get("kind") != "text" and not assessment_turn:
+        return
+    prefix = ASSESSMENT_TURN_KEY_PREFIX if assessment_turn else "tg-text:"
     key_source = (
         f"{assignment_id}:{action.action_id}:{state.revision}:text"
     )
@@ -1914,7 +1942,7 @@ async def _bind_next_text_action(
         assignment_id=assignment_id,
         action_id=action.action_id,
         expected_revision=state.revision,
-        idempotency_key="tg-text:" + hashlib.sha256(key_source.encode("utf-8")).hexdigest(),
+        idempotency_key=prefix + hashlib.sha256(key_source.encode("utf-8")).hexdigest(),
     )
 
 

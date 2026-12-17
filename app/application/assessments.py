@@ -47,6 +47,7 @@ from app.role_catalog import load_role_catalog
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 RECIPIENT_POLICIES = frozenset({"participant", "instructor", "participant_and_instructor"})
 CHANNEL_SEND_LEASE = timedelta(minutes=5)
+ASSESSMENT_TURN_KEY_PREFIX = "tg-assessment-turn:"
 
 
 class AssessmentError(RuntimeError):
@@ -1266,11 +1267,17 @@ class AssessmentService:
             binding.attempt_started_at = now
 
         try:
+            # The persisted key keeps the same protocol after a retry or bot restart.
+            action_input: dict[str, object]
+            if idempotency_key.startswith(ASSESSMENT_TURN_KEY_PREFIX):
+                action_input = {"command": "turn", "text": text}
+            else:
+                action_input = {"kind": "text", "text": text}
             state = await adapter.apply_educational_channel_action(
                 assignment_ref=assignment_ref,
                 action_id=action_id,
                 expected_revision=expected_revision,
-                action_input={"kind": "text", "text": text},
+                action_input=action_input,
                 idempotency_key=idempotency_key,
             )
         except Agent4KChannelActionError as exc:
