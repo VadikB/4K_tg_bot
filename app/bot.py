@@ -1803,8 +1803,15 @@ def _channel_state_text(state: EducationalChannelState, assignment_id: int) -> s
             else:
                 lines = updates or ["Ответ сохранён."]
             if _accepts_assessment_turn(state):
-                lines.append("Отправьте ответ следующим сообщением.")
+                if has_answer and "submit" in _assessment_case_buttons(state):
+                    lines.append(
+                        "Продолжите диалог сообщением или нажмите «Завершить кейс»."
+                    )
+                else:
+                    lines.append("Отправьте ответ следующим сообщением.")
             return "\n\n".join(lines)
+        if payload.get("state") == "between":
+            return "Кейс завершён. Можно открыть следующий."
         if payload.get("state") in {"waiting", "preparing"} and not _assessment_case_buttons(state):
             return "4К готовит кейс. Повторите /get_case чуть позже."
         return "Выберите следующий шаг оценки."
@@ -1882,6 +1889,7 @@ def _assessment_case_buttons(state: EducationalChannelState) -> dict[str, str]:
         "prepare": "Подготовить первый кейс",
         "start": "Открыть первый кейс",
         "next": "Открыть следующий кейс",
+        "submit": "Завершить кейс",
         "retry": "Повторить подготовку",
     }
     return {code: label for code, label in labels.items() if code in commands}
