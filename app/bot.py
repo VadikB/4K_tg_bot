@@ -1714,6 +1714,30 @@ async def connect_program(
     )
 
 
+def _dialogue_updates(history: object) -> tuple[bool, list[str]]:
+    if not isinstance(history, list):
+        return False, []
+    updates: list[str] = []
+    last_turn = None
+    for entry in reversed(history):
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("kind") == "turn":
+            if entry.get("author") == "participant":
+                return True, list(reversed(updates))
+            content = entry.get("text")
+            if last_turn is None and isinstance(content, str) and content:
+                last_turn = content
+        elif entry.get("kind") == "material":
+            payload = entry.get("payload")
+            content = payload.get("text") if isinstance(payload, dict) else None
+        else:
+            continue
+        if isinstance(content, str) and content:
+            updates.append(content)
+    return False, [last_turn] if last_turn else []
+
+
 def _channel_state_text(state: EducationalChannelState, assignment_id: int) -> str:
     next_action = getattr(state, "next_action", None)
     if next_action is None:
@@ -1735,23 +1759,18 @@ def _channel_state_text(state: EducationalChannelState, assignment_id: int) -> s
             pending = payload.get("pending_action")
             if isinstance(pending, dict) and pending.get("state") == "pending":
                 return "Ответ принят. 4К готовит реплику. Чтобы обновить кейс, отправьте /get_case."
-            lines = [situation["scene"]]
-            task = situation.get("assignment")
-            if isinstance(task, str):
-                lines.append(task)
-            materials = situation.get("materials")
-            if isinstance(materials, dict):
-                lines.extend(value for value in materials.values() if isinstance(value, str))
-            history = situation.get("history")
-            if isinstance(history, list):
-                for entry in reversed(history):
-                    if not isinstance(entry, dict) or entry.get("kind") != "turn":
-                        continue
-                    if entry.get("author") == "participant":
-                        break
-                    if isinstance(entry.get("text"), str) and entry["text"]:
-                        lines.append(entry["text"])
-                        break
+            has_answer, updates = _dialogue_updates(situation.get("history"))
+            if not has_answer:
+                lines = [situation["scene"]]
+                task = situation.get("assignment")
+                if isinstance(task, str):
+                    lines.append(task)
+                materials = situation.get("materials")
+                if isinstance(materials, dict):
+                    lines.extend(value for value in materials.values() if isinstance(value, str))
+                lines.extend(updates)
+            else:
+                lines = updates or ["Ответ сохранён."]
             if _accepts_assessment_turn(state):
                 lines.append("Отправьте ответ следующим сообщением.")
             return "\n\n".join(lines)

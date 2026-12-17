@@ -68,6 +68,29 @@ def test_channel_renders_public_text_without_transport_metadata() -> None:
     assert "technical-id" not in text and "hidden" not in text
 
 
+def test_case_refresh_shows_new_dialogue_without_repeating_the_opening() -> None:
+    from app.bot import _channel_state_text
+
+    state = replace(channel_state(), next_action=ChannelNextAction(
+        action_id="continue", action_type="assessment_command", trace=None,
+        input={"kind": "assessment_command", "commands": ["turn"]},
+        participant_payload={"state": "active", "current_situation": {
+            "scene": "Исходная ситуация", "assignment": "Первый вопрос",
+            "materials": {"initial": "Исходные материалы", "new": "Новая сводка"},
+            "history": [
+                {"kind": "turn", "author": "character", "text": "Первая реплика"},
+                {"kind": "turn", "author": "participant", "text": "Ответ участника"},
+                {"kind": "material", "payload": {"text": "Новая сводка"}},
+                {"kind": "turn", "author": "character", "text": "Уточняющий вопрос"},
+            ],
+        }},
+    ))
+
+    assert _channel_state_text(state, 7) == (
+        "Новая сводка\n\nУточняющий вопрос\n\nОтправьте ответ следующим сообщением."
+    )
+
+
 class FakeMessage:
     def __init__(self, text: str, message_id: int = 101) -> None:
         self.text = text
