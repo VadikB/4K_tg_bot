@@ -111,6 +111,52 @@ class FakeMessage:
         self.markup = kwargs.get("reply_markup")
 
 
+async def test_case_can_be_submitted_from_the_saved_answer_view(monkeypatch) -> None:
+    import app.bot as bot_module
+
+    monkeypatch.setattr(bot_module, "Message", FakeMessage)
+    action = ChannelNextAction(
+        action_id="submit-step", action_type="assessment_command", trace=None,
+        input={"kind": "assessment_command", "commands": ["turn", "submit", "finish"]},
+        participant_payload={"state": "active", "current_situation": {
+            "scene": "Исходная ситуация", "history": [
+                {"kind": "turn", "author": "participant", "text": "Сохранённый ответ"},
+            ],
+        }},
+    )
+    current = replace(channel_state(), next_action=action)
+    closed = replace(current, revision=4, next_action=replace(
+        action, action_id="next-step",
+        participant_payload={"state": "between"},
+        input={"kind": "assessment_command", "commands": ["next", "finish"]},
+    ))
+
+    class Service:
+        async def read_my_channel_state(self, *args, **kwargs):
+            return current
+
+        async def apply_my_channel_action(self, *args, **kwargs):
+            assert kwargs["action_input"] == {"command": "submit"}
+            return closed
+
+    class Callback:
+        async def answer(self):
+            pass
+
+    message = FakeMessage("/get_case 7")
+    await bot_module._send_channel_state(message, current, 7)
+    assert message.answers[-1].startswith("Ответ сохранён.")
+    [[button]] = message.markup.inline_keyboard
+    assert button.text == "Завершить кейс"
+    callback = Callback()
+    callback.message = message
+    callback.from_user = message.from_user
+    callback.data = button.callback_data
+    await bot_module.confirm_channel_action(callback, Service(), SimpleNamespace())
+    assert message.answers[-1] == "Кейс завершён. Можно открыть следующий."
+    assert message.markup.inline_keyboard[0][0].text == "Открыть следующий кейс"
+
+
 async def test_character_reply_is_sent_after_processing_without_get_case(monkeypatch) -> None:
     import app.bot as bot_module
 
