@@ -68,6 +68,17 @@ def test_channel_renders_public_text_without_transport_metadata() -> None:
     assert "technical-id" not in text and "hidden" not in text
 
 
+def test_get_case_reports_time_limit_when_collection_is_closed() -> None:
+    from app.bot import _channel_state_text
+    from app.integrations.agent4k import _parse_channel_state
+
+    state = _parse_channel_state({
+        "assignment_ref": "edu:4k-tg-bot:p1:a7", "state": "waiting_for_result", "revision": 4,
+        "next_action": None, "runtime": {"close_reason": "time_budget"},
+    })
+    assert _channel_state_text(state, 7) == "Время оценки истекло. Прохождение закрыто."
+
+
 def test_case_refresh_deduplicates_material_deliveries_but_keeps_character_turns() -> None:
     from app.bot import _channel_state_text
 

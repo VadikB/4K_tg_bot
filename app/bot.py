@@ -1791,6 +1791,12 @@ def _case_reply_key(state: EducationalChannelState) -> tuple[str, int] | None:
 def _channel_state_text(state: EducationalChannelState, assignment_id: int) -> str:
     next_action = getattr(state, "next_action", None)
     if next_action is None:
+        if state.state == "waiting_for_result":
+            if state.close_reason == "time_budget":
+                return "Время оценки истекло. Прохождение закрыто."
+            if state.close_reason == "calendar_deadline":
+                return "Срок прохождения истёк. Оценка закрыта."
+            return "Прохождение оценки закрыто."
         return {
             "preparing": "Готовим первый кейс. Немного позже нажмите /get_case.",
             "awaiting_admission": (

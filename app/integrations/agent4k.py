@@ -102,11 +102,14 @@ class EducationalChannelState:
     revision: int
     next_action: ChannelNextAction | None
     progress: ChannelProgress | None
+    close_reason: str | None = None
 
 
 def _parse_channel_state(payload: dict[str, object]) -> EducationalChannelState:
     raw_action = payload.get("next_action")
     raw_progress = payload.get("progress")
+    runtime = payload.get("runtime")
+    close_reason = runtime.get("close_reason") if isinstance(runtime, dict) else None
     next_action = None
     if isinstance(raw_action, dict):
         presentation = raw_action["presentation"]
@@ -143,6 +146,7 @@ def _parse_channel_state(payload: dict[str, object]) -> EducationalChannelState:
         revision=int(str(payload["revision"])),
         next_action=next_action,
         progress=progress,
+        close_reason=close_reason if isinstance(close_reason, str) else None,
     )
 
 
