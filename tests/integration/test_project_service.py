@@ -1285,13 +1285,16 @@ async def test_synthetic_semester_multi_project_role_assignment_readback(
     assert applied.assignment_ref == selected.assignment_ref
     assert channel_adapter.action_calls[0]["assignment_ref"] == selected.assignment_ref
     text_assignment = channel_assignments[1]
-    await assessments.bind_my_channel_text_action(
-        student,
-        assignment_id=text_assignment.assignment_id,
-        action_id=f"text-action:{text_assignment.assignment_ref}",
-        expected_revision=7,
-        idempotency_key="synthetic-text-action",
-    )
+    text_binding = {
+        "assignment_id": text_assignment.assignment_id,
+        "action_id": f"text-action:{text_assignment.assignment_ref}",
+        "expected_revision": 7,
+        "idempotency_key": ASSESSMENT_TURN_KEY_PREFIX + "synthetic-text-action",
+    }
+    await assessments.bind_my_channel_text_action(student, **text_binding)
+    assert await assessments.cancel_my_pending_channel_input(student)
+    await assessments.bind_my_channel_text_action(student, **text_binding)
+    await assessments.bind_my_channel_text_action(student, **text_binding)
     submitted = await assessments.submit_my_pending_channel_text(
         student,
         text="  Синтетический ответ, который нельзя сохранять  ",
@@ -1302,7 +1305,7 @@ async def test_synthetic_semester_multi_project_role_assignment_readback(
     assert submitted is not None
     assert submitted.assignment_id == text_assignment.assignment_id
     assert channel_adapter.action_calls[1]["action_input"] == {
-        "kind": "text",
+        "command": "turn",
         "text": "  Синтетический ответ, который нельзя сохранять  ",
     }
     async with factory() as session:
