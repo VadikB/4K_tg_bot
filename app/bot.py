@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import unicodedata
 from datetime import date
@@ -1714,6 +1715,10 @@ async def connect_program(
     )
 
 
+CASE_REPLY_POLL_SECONDS = 2
+CASE_REPLY_WAIT_SECONDS = 120
+
+
 def _dialogue_updates(history: object) -> tuple[bool, list[str]]:
     if not isinstance(history, list):
         return False, []
@@ -1738,6 +1743,33 @@ def _dialogue_updates(history: object) -> tuple[bool, list[str]]:
     return False, [last_turn] if last_turn else []
 
 
+def _pending_case_reply(state: EducationalChannelState) -> bool:
+    action = state.next_action
+    if action is None or action.action_type != "assessment_command":
+        return False
+    pending = (action.participant_payload or {}).get("pending_action")
+    return isinstance(pending, dict) and pending.get("state") == "pending"
+
+
+def _case_reply_key(state: EducationalChannelState) -> tuple[str, int] | None:
+    action = state.next_action
+    if action is None or action.action_type != "assessment_command":
+        return None
+    situation = (action.participant_payload or {}).get("current_situation")
+    if not isinstance(situation, dict):
+        return None
+    situation_id = situation.get("situation_id")
+    history = situation.get("history")
+    if not isinstance(situation_id, str) or not isinstance(history, list):
+        return None
+    for entry in reversed(history):
+        if (isinstance(entry, dict) and entry.get("kind") == "turn"
+                and entry.get("author") == "participant"):
+            sequence = entry.get("sequence_no")
+            return (situation_id, sequence) if isinstance(sequence, int) else None
+    return None
+
+
 def _channel_state_text(state: EducationalChannelState, assignment_id: int) -> str:
     next_action = getattr(state, "next_action", None)
     if next_action is None:
@@ -1756,9 +1788,8 @@ def _channel_state_text(state: EducationalChannelState, assignment_id: int) -> s
     if next_action.action_type == "assessment_command" and payload is not None:
         situation = payload.get("current_situation")
         if isinstance(situation, dict) and isinstance(situation.get("scene"), str):
-            pending = payload.get("pending_action")
-            if isinstance(pending, dict) and pending.get("state") == "pending":
-                return "Ответ принят. 4К готовит реплику. Чтобы обновить кейс, отправьте /get_case."
+            if _pending_case_reply(state):
+                return "Ответ принят. 4К готовит реплику."
             has_answer, updates = _dialogue_updates(situation.get("history"))
             if not has_answer:
                 lines = [situation["scene"]]
@@ -2027,9 +2058,10 @@ async def channel_text_answer(
         return
     if message.text.startswith("/"):
         return
+    identity = identity_from_message(message)
     try:
         submitted = await assessment_service.submit_my_pending_channel_text(
-            identity_from_message(message),
+            identity,
             text=message.text,
             telegram_chat_id=message.chat.id,
             telegram_message_id=message.message_id,
@@ -2042,7 +2074,7 @@ async def channel_text_answer(
         return
     try:
         await _bind_next_text_action(
-            identity_from_message(message),
+            identity,
             assignment_id=submitted.assignment_id,
             state=submitted.state,
             assessment_service=assessment_service,
@@ -2051,6 +2083,53 @@ async def channel_text_answer(
         await message.answer(str(exc))
         return
     await _send_channel_state(message, submitted.state, submitted.assignment_id)
+    if _pending_case_reply(submitted.state):
+        key = _case_reply_key(submitted.state)
+        if key is not None:
+            await _deliver_case_reply(
+                message, identity, assignment_id=submitted.assignment_id, key=key,
+                assessment_service=assessment_service, adapter=agent4k_adapter,
+            )
+
+
+async def _deliver_case_reply(
+    message: Message,
+    identity: TelegramIdentity,
+    *,
+    assignment_id: int,
+    key: tuple[str, int],
+    assessment_service: AssessmentService,
+    adapter: Agent4KPort,
+) -> None:
+    try:
+        async with asyncio.timeout(CASE_REPLY_WAIT_SECONDS):
+            while True:
+                await asyncio.sleep(CASE_REPLY_POLL_SECONDS)
+                try:
+                    state = await assessment_service.read_my_channel_state(
+                        identity, assignment_id=assignment_id, adapter=adapter,
+                    )
+                except AccessDeniedError:
+                    return
+                except AssessmentError:
+                    continue
+                if _case_reply_key(state) != key:
+                    return
+                if not _pending_case_reply(state):
+                    break
+    except TimeoutError:
+        await message.answer(
+            f"4К ещё готовит реплику. Проверьте /get_case {assignment_id} чуть позже."
+        )
+        return
+    try:
+        await _bind_next_text_action(
+            identity, assignment_id=assignment_id, state=state,
+            assessment_service=assessment_service,
+        )
+    except (AccessDeniedError, AssessmentError):
+        return
+    await _send_channel_state(message, state, assignment_id)
 
 
 def build_dispatcher(

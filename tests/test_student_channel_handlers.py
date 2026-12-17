@@ -111,6 +111,48 @@ class FakeMessage:
         self.markup = kwargs.get("reply_markup")
 
 
+async def test_character_reply_is_sent_after_processing_without_get_case(monkeypatch) -> None:
+    import app.bot as bot_module
+
+    monkeypatch.setattr(bot_module, "CASE_REPLY_POLL_SECONDS", 0)
+    history = [{"kind": "turn", "author": "participant", "sequence_no": 8, "text": "Ответ"}]
+    situation = {"situation_id": "case-7", "scene": "Вводная", "history": history}
+    action = ChannelNextAction(
+        action_id="pending", action_type="assessment_command", trace=None,
+        input={"kind": "assessment_command", "commands": []},
+        participant_payload={
+            "current_situation": situation, "pending_action": {"state": "pending"},
+        },
+    )
+    pending = replace(channel_state(), next_action=action)
+    ready = replace(pending, revision=4, next_action=replace(
+        action, action_id="ready", input={"kind": "assessment_command", "commands": ["turn"]},
+        participant_payload={"current_situation": {**situation, "history": [
+            *history, {"kind": "turn", "author": "character", "text": "Уточняющая реплика"},
+        ]}},
+    ))
+
+    class Service:
+        states = iter([pending, ready])
+
+        async def submit_my_pending_channel_text(self, *args, **kwargs):
+            return SubmittedChannelInput(assignment_id=7, state=pending)
+
+        async def read_my_channel_state(self, *args, **kwargs):
+            assert kwargs["assignment_id"] == 7
+            return next(self.states)
+
+        async def bind_my_channel_text_action(self, *args, **kwargs):
+            assert kwargs["action_id"] == "ready"
+
+    message = FakeMessage("Ответ")
+    await bot_module.channel_text_answer(message, Service(), SimpleNamespace())
+    assert message.answers == [
+        "Ответ принят. 4К готовит реплику.",
+        "Уточняющая реплика\n\nОтправьте ответ следующим сообщением.",
+    ]
+
+
 async def test_get_case_dispatches_the_4k_start_command_and_renders_the_case(monkeypatch) -> None:
     import app.bot as bot_module
 
