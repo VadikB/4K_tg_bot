@@ -1722,24 +1722,42 @@ CASE_REPLY_WAIT_SECONDS = 120
 def _dialogue_updates(history: object) -> tuple[bool, list[str]]:
     if not isinstance(history, list):
         return False, []
+    has_answer = False
     updates: list[str] = []
+    shown_fragments: set[tuple[str, str | None, str]] = set()
     last_turn = None
-    for entry in reversed(history):
+    for entry in history:
         if not isinstance(entry, dict):
             continue
         if entry.get("kind") == "turn":
             if entry.get("author") == "participant":
-                return True, list(reversed(updates))
+                has_answer = True
+                updates.clear()
+                shown_fragments.clear()
+                continue
             content = entry.get("text")
-            if last_turn is None and isinstance(content, str) and content:
-                last_turn = content
-        elif entry.get("kind") == "material":
+            if isinstance(content, str) and content:
+                if has_answer:
+                    updates.append(content)
+                else:
+                    last_turn = content
+        elif has_answer and entry.get("kind") == "material":
             payload = entry.get("payload")
-            content = payload.get("text") if isinstance(payload, dict) else None
-        else:
-            continue
-        if isinstance(content, str) and content:
+            if not isinstance(payload, dict):
+                continue
+            content = payload.get("text")
+            if not isinstance(content, str) or not content:
+                continue
+            material_id = payload.get("material_id")
+            event_id = payload.get("event_id")
+            if isinstance(material_id, str) and (event_id is None or isinstance(event_id, str)):
+                fragment = (material_id, event_id, content)
+                if fragment in shown_fragments:
+                    continue
+                shown_fragments.add(fragment)
             updates.append(content)
+    if has_answer:
+        return True, updates
     return False, [last_turn] if last_turn else []
 
 
